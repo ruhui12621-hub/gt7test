@@ -23,3 +23,25 @@ class SprintTests(unittest.TestCase):
         self.assertIsNone(offset(im))
         im[305:311,505:529] = (90,130,155)
         self.assertTrue(20 < offset(im) < 50)
+
+class ExtendedTests(unittest.TestCase):
+    def test_bridge_and_end(self):
+        from dunlop import ThroughLeft
+        p = ThroughLeft()
+        frame = np.zeros((540,960,3),np.uint8)
+        frame[276:332,290:670,2] = 200
+        p.update(24,frame)
+        frame.fill(0)
+        self.assertEqual(p.update(32,frame),(4400,212,0))
+        frame[226:248,340:620,0] = 180
+        self.assertEqual(p.update(34,frame),(0,184,0))
+        self.assertEqual(p.update(36,frame),(-8300,184,0))
+        self.assertEqual(p.update(38,frame),(-4800,184,0))
+        self.assertEqual(p.update(39.2,frame),(0,0,0))
+        self.assertTrue(p.done)
+
+    def test_missing_anchor(self):
+        from dunlop import ThroughLeft
+        p = ThroughLeft()
+        self.assertEqual(p.update(35.5,np.zeros((540,960,3),np.uint8)),(0,0,0))
+        self.assertTrue(p.done)
