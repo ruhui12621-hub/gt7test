@@ -46,7 +46,7 @@ print(meta["frame"], meta["age_ms"], zone(position(frame)), line(frame), aim(fra
 
 首弯按约 5 Hz 采样，将最近五个 `(time.monotonic(), line(frame), aim(frame))` 元组组成列表传给 `forecast.right_warning(samples)`。仅在起点右弯观察。False 也可能表示数据不足。
 
-frame 是渲染序号，age_ms 是发布后的帧龄。两者不能排除采集卡冻结。60 FPS 下三阶段取帧理论上限约 20 次/秒。实际频率和总延迟待测。
+frame 是渲染序号，age_ms 是发布后的帧龄。两者不能排除采集卡冻结。60 FPS 下三阶段取帧理论上限约 20 次/秒。本机实测频率见下文，总延迟待测。
 
 ## 重试、驾驶和停止
 
@@ -85,3 +85,7 @@ with Driver() as pad:
 | BUSY 或 OFFLINE | 检查是否已有控制进程、Chiaki 是否连接 PS5，以及托盘 AI Menu API 开关。 |
 
 不要上传 menu.endpoint、配对信息或包含账号的画面。
+
+## 修复后本机实测
+
+安装 ffb93f8 版本后，手柄 READY、视频在线。OBS DirectShow 输出 2560×1440。60 次串行取帧和旧版识别分析合计 19.21 Hz，等待中位数 46.94 ms、P95 为 49.94 ms。这次测量在起跑前进行，未测 PS5 到手柄的完整延迟。首弯直接取帧使用 [dunlop.py](dunlop.py) 的颜色阈值，旧版虚拟摄像机阈值曾把草地识别成行车线。
