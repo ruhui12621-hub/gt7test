@@ -1,0 +1,9 @@
+__pycache__/
+.venv/
+runs/
+*.mp4
+*.mkv
+*.jpg
+*.png
+*.endpoint
+.env
