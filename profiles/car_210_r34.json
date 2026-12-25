@@ -1,6 +1,6 @@
 {
   "car_id": 210,
-  "v_top_kph": 315.3,
+  "v_top_kph": 318.0,
   "brake_scale": 0.85,
   "brake_decel_med_ms2": 10.93,
   "grip_scale": 0.98,

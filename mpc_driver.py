@@ -294,35 +294,47 @@ class MPCTrackDriver(UDPTrackDriver):
         self._prev_steer = steer_f
         steer = int(round(steer_f))
 
-        # Joint longitudinal command from horizon minimum-time & friction-circle Trail-Braking
+        # Joint longitudinal command: 3-zone smooth control (Full Gas -> Coast/Lift -> Proportional Trail-Brake)
+        # Eliminates mid-corner bang-bang brake stabbing that previously threw away 12-15 s/lap.
         look_brk = int(np.clip(self.latency_s * max(v_kph, 30.0) / 3.6, 3, 16))
         win = (i0 + np.arange(0, look_brk + 1)) % self.n
+        v_now_opt = float(self.v_opt[i0])
         v_tgt_kph = float(self.v_opt[win].min())
+        v_40m_opt = float(self.v_opt[(i0 + 40) % self.n])
+        is_braking_zone = ((v_now_opt - v_tgt_kph) >= 2.5) or ((v_now_opt - v_40m_opt) >= 12.0)
         if v_lim_seq[0] < v_ref_seq[0] * 0.99:
             v_tgt_kph = min(v_tgt_kph, float(v_lim_seq[0]) * 3.6)
-        if abs(steer_raw) > 26500.0 and v_kph > 75.0:
-            sat_ratio = min(1.0, (abs(steer_raw) - 26500.0) / 15000.0)
-            v_tgt_kph *= (1.0 - 0.08 * sat_ratio)
+        if abs(steer_raw) > 27500.0 and v_kph > 75.0:
+            sat_ratio = min(1.0, (abs(steer_raw) - 27500.0) / 14000.0)
+            v_tgt_kph *= (1.0 - 0.06 * sat_ratio)
 
         dv = float(v_kph) - v_tgt_kph
-        if dv > 1.0:
+        if dv <= 0.0:
+            brake = 0
+            gas = 255
+        elif (not is_braking_zone) and dv <= 3.0:
+            # Smooth mid-corner throttle modulation / coasting band: zero brake stabbing!
+            brake = 0
+            gas = int(round(float(np.interp(dv, [0.0, 1.8, 3.0], [235.0, 95.0, 0.0]))))
+        elif is_braking_zone and dv <= 0.8:
+            brake = 0
+            gas = int(round(float(np.interp(dv, [0.0, 0.8], [180.0, 0.0]))))
+        else:
             gas = 0
-            brake = int(np.clip(135.0 + dv * 15.0, 135, 255))
+            if is_braking_zone:
+                brake = int(np.clip(135.0 + dv * 16.0, 135, 255))
+            else:
+                brake = int(np.clip(45.0 + (dv - 3.0) * 18.0, 45, 255))
             # Friction-circle Trail-Braking coupled to MPC delta_0
             lat_lim_0 = eff_lat_base + aero_k * v0 * v0
             a_lat_0 = (v0 * v0) * abs(delta_0) / 2.8
             lat_frac = min(0.92, a_lat_0 / lat_lim_0)
+            brk_floor = 95 if is_braking_zone else 35
             if lat_frac > 0.50 and dv < 14.0:
-                brake = int(max(105, brake * float(np.sqrt(max(0.25, 1.0 - 0.65 * lat_frac * lat_frac)))))
+                brake = int(max(brk_floor, brake * float(np.sqrt(max(0.25, 1.0 - 0.65 * lat_frac * lat_frac)))))
             if front_slip < -0.15 and v_kph > 55.0:
-                brake = int(max(105, brake * 0.80))
+                brake = int(max(brk_floor, brake * 0.80))
             self._slip_int *= 0.85
-        elif dv > 0.0:
-            brake = 0
-            gas = int(np.clip(215.0 - dv * 90.0, 90, 255))
-        else:
-            brake = 0
-            gas = 255
 
         # Closed-loop PI rear slip-ratio traction control
         if gas > 0 and v_kph > 40.0:

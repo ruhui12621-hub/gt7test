@@ -141,7 +141,7 @@ def detect_road_obstacle(frame):
 class TrafficDetector:
     """Real-time wrapper around trained TrafficNet weights."""
 
-    def __init__(self, weights_path, prob_thresh=0.55):
+    def __init__(self, weights_path, prob_thresh=0.78):
         self.prob_thresh = float(prob_thresh)
         self.model = TrafficNet()
         state = torch.load(str(weights_path), map_location="cpu", weights_only=True)
@@ -203,24 +203,21 @@ class TrafficMPC:
         self.last_t = t
 
         prob, car = (0.0, None)
+        obs_confirmed = False
         if self.detector is not None:
-            # In rain/storm (wetness > 0.10), dry-trained TrafficNet hallucinates on dark spray/barriers,
-            # while real GT7 cars have bright rain-lights/taillights cleanly caught by detect_road_obstacle.
-            if wetness > 0.10:
-                obs = detect_road_obstacle(frame)
-                if obs is not None:
-                    car = obs
-                    prob = 0.88
-            else:
+            # Deterministic road-obstacle (shadow + taillight) detector is primary across all weather;
+            # dry-trained TrafficNet CNN only assists when dry (wetness <= 0.05) and high confidence.
+            obs = detect_road_obstacle(frame)
+            if obs is not None:
+                car = obs
+                prob = 0.88
+                obs_confirmed = True
+            elif wetness <= 0.05:
                 prob, car = self.detector.detect(frame)
-                if car is None:
-                    obs = detect_road_obstacle(frame)
-                    if obs is not None:
-                        car = obs
-                        prob = max(prob, 0.86)
         if car is None and fallback_car is not None:
             car = fallback_car
             prob = max(prob, 0.85)
+            obs_confirmed = True
         self.last_prob = prob
         self.last_car = car
 
@@ -323,15 +320,17 @@ class TrafficMPC:
                             gas_cap = 110
                     return self.evade_m, gas_cap, brake_min, self.mode
                 else:
-                    # Both corridors genuinely blocked!
+                    # Both corridors genuinely blocked! Only slam emergency brake when confirmed by
+                    # deterministic obstacle/taillight geometry (prevents empty-track CNN ghost slams).
                     self.mode = "blocked"
-                    brk_w = 190 if high_speed else 235
-                    lift_w = 140 if high_speed else 170
-                    if car.width >= brk_w and abs(car.x) < 85:
-                        gas_cap = 0
-                        brake_min = 240
-                    elif car.width >= lift_w:
-                        gas_cap = 120
+                    if obs_confirmed:
+                        brk_w = 190 if high_speed else 235
+                        lift_w = 140 if high_speed else 170
+                        if car.width >= brk_w and abs(car.x) < 85:
+                            gas_cap = 0
+                            brake_min = 240
+                        elif car.width >= lift_w:
+                            gas_cap = 120
                     return self.evade_m, gas_cap, brake_min, self.mode
 
             self.mode = "track"
