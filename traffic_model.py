@@ -309,28 +309,35 @@ class TrafficMPC:
                     max_lat = min(max(0.6, side_room), 2.1 if abs(kappa_cur) < 0.002 else 1.35)
                     mag = min(max_lat, float(np.interp(car.width, [55, 130, 200], [1.45, 1.85, max_lat])))
                     tgt = best_side * mag
-                    ramp = 3.2 if abs(kappa_cur) < 0.002 else 2.2
+                    # 4.8 m/s on straights clears cars faster at 300 kph (MPC slew-rate limiter prevents tank-slappers)
+                    ramp = 4.8 if abs(kappa_cur) < 0.002 else 2.4
                     self.evade_m += float(np.clip(tgt - self.evade_m, -ramp * dt, ramp * dt))
-                    # Point-blank rear-end protection: if car is still overlapping ahead before lateral shift completes
-                    if abs(car.x) < 105:
-                        if car.width >= 200 or (high_speed and car.width >= 185):
+                    # Tight-hairpin yield (Arnage / Mulsanne / Chicane apexes): never dive-bomb full gas into apex rival
+                    if abs(kappa_cur) >= 0.006 and abs(car.x) < 115:
+                        if car.width >= 185:
                             gas_cap = 0
-                            brake_min = 190
-                        elif car.width >= 170 or (high_speed and car.width >= 150):
-                            gas_cap = 110
+                            brake_min = max(brake_min, 150)
+                        elif car.width >= 140:
+                            gas_cap = min(gas_cap, 125)
+                    # Point-blank rear-end protection: if car is still overlapping ahead before lateral shift completes
+                    if abs(car.x) < 110:
+                        if car.width >= 195 or (high_speed and car.width >= 165):
+                            gas_cap = 0
+                            brake_min = max(brake_min, 200)
+                        elif car.width >= 165 or (high_speed and car.width >= 135):
+                            gas_cap = min(gas_cap, 110)
                     return self.evade_m, gas_cap, brake_min, self.mode
                 else:
-                    # Both corridors genuinely blocked! Only slam emergency brake when confirmed by
-                    # deterministic obstacle/taillight geometry (prevents empty-track CNN ghost slams).
+                    # Both corridors genuinely blocked! Brake proactively at high speed (never hold gas=255!)
                     self.mode = "blocked"
-                    if obs_confirmed:
-                        brk_w = 190 if high_speed else 235
-                        lift_w = 140 if high_speed else 170
-                        if car.width >= brk_w and abs(car.x) < 85:
+                    if obs_confirmed or prob >= 0.85:
+                        brk_w = 155 if high_speed else 205
+                        lift_w = 115 if high_speed else 155
+                        if car.width >= brk_w and abs(car.x) < 110:
                             gas_cap = 0
-                            brake_min = 240
+                            brake_min = 220
                         elif car.width >= lift_w:
-                            gas_cap = 120
+                            gas_cap = 110
                     return self.evade_m, gas_cap, brake_min, self.mode
 
             self.mode = "track"

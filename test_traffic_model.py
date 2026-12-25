@@ -89,6 +89,30 @@ class TrafficModelTest(unittest.TestCase):
         self.assertGreater(car.x, 20.0)
         self.assertGreaterEqual(car.width, 60)
 
+    def test_hairpin_yields_instead_of_divebombing_rival(self):
+        mpc = TrafficMPC(detector=None)
+        im = _asphalt_frame()
+        # Tight Arnage hairpin (kappa=0.012) with rival car filling apex ahead (w=190)
+        mpc.step(0.0, im, v_kph=75.0, kappa_cur=0.012, kappa_ahead=0.010, fallback_car=Car(20.0, 190))
+        _, gas, brk, mode = mpc.step(
+            0.05, im, v_kph=75.0, kappa_cur=0.012, kappa_ahead=0.010, fallback_car=Car(20.0, 190)
+        )
+        self.assertEqual(mode, "pass_fast")
+        self.assertEqual(gas, 0)
+        self.assertGreaterEqual(brk, 150)
+
+    def test_highspeed_blocked_brakes_early_at_300kph(self):
+        mpc = TrafficMPC(detector=None)
+        im = np.zeros((540, 960, 3), dtype=np.uint8)
+        im[:, :, 2] = 240  # both corridors blocked
+        mpc.step(0.0, im, v_kph=300.0, kappa_cur=0.0, kappa_ahead=0.0, fallback_car=Car(10.0, 165))
+        _, gas, brk, mode = mpc.step(
+            0.05, im, v_kph=300.0, kappa_cur=0.0, kappa_ahead=0.0, fallback_car=Car(10.0, 165)
+        )
+        self.assertEqual(mode, "blocked")
+        self.assertEqual(gas, 0)
+        self.assertGreaterEqual(brk, 200)
+
 
 if __name__ == "__main__":
     unittest.main()
