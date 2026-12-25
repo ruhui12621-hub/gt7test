@@ -26,6 +26,10 @@ class CameraViewTests(unittest.TestCase):
     def test_detects_bumper_vs_non_bumper(self):
         self.assertTrue(is_bumper_cam(_make_bumper_frame()))
         self.assertFalse(is_bumper_cam(_make_non_bumper_frame()))
+        # Red car in Chase Cam (red_px >= 200 + bottom-right MFD dots, no top mirror) must NOT be bumper cam
+        red_chase = _make_non_bumper_frame()
+        red_chase[410:440, 620:660] = (0, 0, 230)
+        self.assertFalse(is_bumper_cam(red_chase))
 
     def test_ensure_bumper_cam_cycles_until_match(self):
         frames = [_make_non_bumper_frame(), _make_non_bumper_frame(), _make_bumper_frame()]

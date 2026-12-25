@@ -51,9 +51,12 @@ def bumper_cam_metrics(im):
 def is_bumper_cam(im):
     """Return True iff the BGR game frame is in GT7 Bumper Cam (training view)."""
     m = bumper_cam_metrics(im)
-    if m["mfd_r"] >= 6 and m["mfd_c"] == 0 and m["red_px"] < 200:
+    has_mirror = m["mirror_bot"] >= 6.0 and (m["left_e"] >= 8.0 or m["right_e"] >= 8.0)
+    # Chase/Hood/Cockpit views place MFD at bottom-right (mfd_r >= 6) with NO top-center mirror.
+    # Reject red car bodies (e.g. red Escudo in Chase Cam) that trigger red_px >= 200 without a mirror.
+    if m["mfd_r"] >= 6 and not has_mirror:
         return False
-    if m["red_px"] >= 200:
+    if m["red_px"] >= 200 and (has_mirror or m["mfd_r"] < 6):
         return True
     return m["mirror_bot"] >= 9.0 and m["left_e"] >= 12.0 and m["right_e"] >= 12.0
 
