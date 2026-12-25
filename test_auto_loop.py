@@ -11,13 +11,13 @@ class TestAutoLoop(unittest.TestCase):
     def test_offline_digital_twin_ilc_converges_on_synthetic_oval(self):
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)
-            # Build a smooth 1,570m circular track (R = 250m)
+            # Build a smooth 1,570m circular track (R = 250m) curving right (positive kappa in udp_driver)
             n = 1570
             s = np.arange(n, dtype=np.float64)
             theta = s / 250.0
-            x = 250.0 * np.sin(theta)
+            x = -250.0 * np.sin(theta)
             z = 250.0 * np.cos(theta)
-            kappa = np.full(n, 1.0 / 250.0)
+            kappa = np.full(n, -1.0 / 250.0)
             tmap = td / "oval.npz"
             np.savez(tmap, s=s, x=x, z=z, kappa=kappa, mu_map=np.full(n, 0.88))
 
