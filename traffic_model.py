@@ -181,9 +181,11 @@ class TrafficMPC:
                 clr_l = corridor_clearance(frame, -1)
                 clr_r = corridor_clearance(frame, +1)
 
-                # Score left (-1) vs right (+1): strict asphalt clearance (>=0.72) + rival offset + corner outer line
+                # Score left (-1) vs right (+1): asphalt clearance + rival offset + corner outer line
+                # On straights/grid launch (white start-box lines), 0.58 avoids unnecessary 'blocked' slams
+                min_clr = 0.58 if abs(kappa_cur) < 0.002 else 0.70
                 def _score(side, clr):
-                    if clr < 0.72:
+                    if clr < min_clr:
                         return -1.0
                     s = clr
                     # Prefer side opposite rival

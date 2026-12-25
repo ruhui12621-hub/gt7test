@@ -378,8 +378,10 @@ def run_60hz_session(
                     time.sleep(0.012)
                     continue
 
-                # Auto Bumper Cam check once live vision frame arrives (zero-blackout when supported)
-                if not cam_checked and vis.frame_seq > 0 and t >= 1.5:
+                # Auto Bumper Cam check once live vision frame arrives (zero-blackout when supported).
+                # Delay to t>=5.0s on rolling starts so GT7 finishes its intro chase-cam transition first!
+                cam_wait_s = 5.0 if rolling_start else 1.5
+                if not cam_checked and vis.frame_seq > 0 and t >= cam_wait_s:
                     if not vis.bumper_cam:
                         if drive_btn_ok:
                             if not btn_queue:
