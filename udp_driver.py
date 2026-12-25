@@ -91,8 +91,14 @@ class UDPTrackDriver:
         if self.v_opt is not None and abs(mu - self.mu) < 0.015:
             return
         self.mu = mu
-        # Extra wet-weather stability margin when track wetness pulls mu < 0.84
-        wet_extra = 0.88 if self.mu < 0.84 else 1.0
+        # Smooth wet-weather stability margin starting at mu < 0.90 (fixes w=0.30-0.45 transitional overshoots)
+        if self.mu < 0.90:
+            wet_frac = min(1.0, (0.90 - self.mu) / 0.14)
+            wet_extra = 1.0 - 0.14 * wet_frac
+            wet_brk = 1.0 - 0.12 * wet_frac
+        else:
+            wet_extra = 1.0
+            wet_brk = 1.0
         eff = self.mu * self.grip_scale * wet_extra
         self.v_opt, self.lap_time_est = solve_min_time_profile(
             self.s,
@@ -100,8 +106,8 @@ class UDPTrackDriver:
             v_top_kph=self.v_top_kph,
             a_lat_base=13.8 * eff,
             aero_lat_k=0.0010 * eff,
-            a_brk_base=11.4 * eff * self.brake_scale,
-            aero_brk_k=0.0011 * eff * self.brake_scale,
+            a_brk_base=11.4 * eff * self.brake_scale * wet_brk,
+            aero_brk_k=0.0011 * eff * self.brake_scale * wet_brk,
             a_acc_0=9.5 * min(1.0, eff + 0.15),
             mu_map=self.mu_map,
         )
@@ -158,9 +164,9 @@ class UDPTrackDriver:
         tire_wear=0.0,
     ):
         """Compute (steer, gas, brake, info) from live 60 Hz UDP telemetry with slip stabilization."""
-        # Adaptive tire-wear grip reduction when front/rear tires wear past 55%
+        # Adaptive tire-wear grip reduction (steeper drop past 50% red wear on dry IM)
         if mu is not None:
-            wear_factor = 1.0 - 0.22 * max(0.0, float(tire_wear) - 0.55) / 0.45
+            wear_factor = 1.0 - 0.34 * max(0.0, float(tire_wear) - 0.50) / 0.50
             self.set_mu(float(mu) * wear_factor)
         i0, dist_err = self._locate(x, z)
 

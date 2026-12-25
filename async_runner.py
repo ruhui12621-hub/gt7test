@@ -294,6 +294,7 @@ def run_60hz_session(
     start_fuel_pct = None
     start_fuel_s = None
     last_fm_check_t = -10.0
+    last_fm_switch_t = -30.0
     wear_pit_streak = 0
     stuck_since = None
     recover_until = 0.0
@@ -436,7 +437,13 @@ def run_60hz_session(
                         auto_pit_laps_left = max(1, total_laps - cur_lap)
                         print(f"AUTO_STRATEGY_EMERGENCY_PIT lap={cur_lap} fuel={pkt['fuel_pct']:.1f}%", flush=True)
 
-                    if tgt_fm != current_fm and abs(udp_drv.kappa[idx]) < 0.0018 and pkt["speed_kph"] > 150.0:
+                    # Hysteresis + 25s cooldown prevents FM1<->FM2 ping-ponging
+                    fm_change_ok = (
+                        tgt_fm != current_fm
+                        and (t - last_fm_switch_t) >= 25.0
+                        and (tgt_fm > current_fm or (t - last_fm_switch_t) >= 45.0)
+                    )
+                    if fm_change_ok and abs(udp_drv.kappa[idx]) < 0.0018 and pkt["speed_kph"] > 150.0:
                         driver.close()
                         ok_nav, _ = navigate_to_fuel_map(
                             lambda: capture_obs_frame(video_mod), menu_mod.press, max_taps=8
@@ -445,6 +452,7 @@ def run_60hz_session(
                             current_fm, on_fuel_page = apply_fuel_map_mfd(
                                 menu_mod.press, current_fm, tgt_fm, on_fuel_page=True
                             )
+                            last_fm_switch_t = t
                             print(f"AUTO_STRATEGY_FM lap={cur_lap} fm={current_fm} fuel={pkt['fuel_pct']:.1f}%", flush=True)
                         driver.__enter__()
 

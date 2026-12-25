@@ -71,9 +71,11 @@ def detect_mfd_page(im):
     red = int((((hsv[:, :, 0] < 12) | (hsv[:, :, 0] > 168)) & (hsv[:, :, 1] > 110) & (hsv[:, :, 2] > 70)).sum())
     yellow = int(((hsv[:, :, 0] >= 15) & (hsv[:, :, 0] <= 38) & (hsv[:, :, 1] > 100) & (hsv[:, :, 2] > 90)).sum())
     green = int(((hsv[:, :, 0] >= 40) & (hsv[:, :, 0] <= 88) & (hsv[:, :, 1] > 80) & (hsv[:, :, 2] > 70)).sum())
+    blue = int(((hsv[:, :, 0] >= 95) & (hsv[:, :, 0] <= 135) & (hsv[:, :, 1] > 90) & (hsv[:, :, 2] > 80)).sum())
 
-    # Fuel Map has a distinct green (LEAN) + red/orange (POWER) vertical gauge
-    if green >= 35 and (red >= 20 or yellow >= 20):
+    # Lap Times page has blue/green/red sector delta boxes; Fuel Map has NO blue
+    # and concentrates green+red in the vertical bar (no horizontal blue delta bar)
+    if green >= 35 and (red >= 20 or yellow >= 20) and blue < 15:
         return "fuel_map"
     # Torque Distribution has a prominent yellow semicircular arc and no green
     if yellow >= 120 and green < 25:
