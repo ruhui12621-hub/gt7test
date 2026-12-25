@@ -85,6 +85,7 @@ class VisionWorker:
         self._smooth_wear = 0.0
         self._smooth_front_wear = 0.0
         self._rem_time_s = -1.0
+        self._rem_buf = []
         self._thread = None
         self._t0 = time.monotonic()
 
@@ -152,7 +153,13 @@ class VisionWorker:
             mfd = detect_mfd_page(im)
             rem_s = read_remaining_time_s(im)
             if rem_s is not None:
-                self._rem_time_s = rem_s
+                self._rem_buf.append(rem_s)
+                if len(self._rem_buf) > 7:
+                    self._rem_buf.pop(0)
+                if len(self._rem_buf) >= 3:
+                    med = float(np.median(self._rem_buf))
+                    if self._rem_time_s < 0 or abs(med - self._rem_time_s) < 90.0:
+                        self._rem_time_s = med
 
             snap = VisionSnapshot(
                 lat_bias_m=float(lat_bias),

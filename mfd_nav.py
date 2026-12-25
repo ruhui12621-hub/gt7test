@@ -64,7 +64,7 @@ def estimate_total_laps(cur_lap, s_m, rem_s, avg_lap_s=288.0, track_len_m=13525.
     if rem_after_cur <= 5.0:
         return cur_lap
     extra_laps = int(math.ceil(rem_after_cur / avg_lap_s))
-    return int(np.clip(cur_lap + extra_laps, cur_lap, 8))
+    return int(np.clip(cur_lap + extra_laps, cur_lap, 7))
 
 
 def detect_tire_wear(im):
