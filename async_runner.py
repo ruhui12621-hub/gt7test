@@ -602,7 +602,7 @@ def run_60hz_session(
                 save_dir=root,
                 unpause_first=False,
             )
-        else:
+        elif ticks > 0:
             print("Pause request", menu_mod.press("options"), flush=True)
 
     return {"ticks": ticks, "elapsed_s": time.monotonic() - t0, "csv_path": csv_path, "pit_handover": pit_handover}
