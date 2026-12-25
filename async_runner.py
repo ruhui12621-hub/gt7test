@@ -658,9 +658,12 @@ def run_60hz_session(
         if tel_obj is None:
             tel.close()
         if pit_handover and telemetry_ip:
+            # Fill full tank (laps_left >= 4) at mid-race pit stop (+2.5s) to guarantee a true 1-stop
+            # whether the 30-min clock finishes at 6 laps or 7 laps!
+            pit_laps_fill = max(4, auto_pit_laps_left)
             execute_pit_stop(
                 tel_ip=telemetry_ip,
-                laps_left=auto_pit_laps_left,
+                laps_left=pit_laps_fill,
                 tire_right_taps=pit_tire_taps,
                 change_tires=True,
                 fuel_per_lap=live_fpl,
