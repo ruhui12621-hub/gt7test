@@ -158,13 +158,26 @@ class VisionWorker:
                 save_idx += 1
 
 
+_FRAME_BUF = None
+
+
 def capture_obs_frame(video_mod):
-    meta, raw = video_mod.capture(timeout=0.35)
-    h, w = meta["height"], meta["width"]
-    if abs(w / h - 16 / 9) > 0.01 or meta.get("age_ms", 0) > 400:
-        raise RuntimeError("unexpected or stale video")
-    rgba = np.frombuffer(raw, np.uint8).reshape(h, w, 4)
-    small = cv2.resize(rgba, (960, 540), interpolation=cv2.INTER_AREA)
+    global _FRAME_BUF
+    if hasattr(video_mod, "capture_into"):
+        if _FRAME_BUF is None:
+            _FRAME_BUF = bytearray(3840 * 2160 * 4)
+        meta, nbytes = video_mod.capture_into(_FRAME_BUF, timeout=0.35)
+        h, w = meta["height"], meta["width"]
+        if abs(w / h - 16 / 9) > 0.01 or meta.get("age_ms", 0) > 400:
+            raise RuntimeError("unexpected or stale video")
+        rgba = np.frombuffer(_FRAME_BUF, np.uint8, count=nbytes).reshape(h, w, 4)
+    else:
+        meta, raw = video_mod.capture(timeout=0.35)
+        h, w = meta["height"], meta["width"]
+        if abs(w / h - 16 / 9) > 0.01 or meta.get("age_ms", 0) > 400:
+            raise RuntimeError("unexpected or stale video")
+        rgba = np.frombuffer(raw, np.uint8).reshape(h, w, 4)
+    small = rgba if (w == 960 and h == 540) else cv2.resize(rgba, (960, 540), interpolation=cv2.INTER_AREA)
     return meta["frame"], cv2.cvtColor(small, cv2.COLOR_RGBA2BGR)
 
 
