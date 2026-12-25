@@ -27,16 +27,36 @@ class TestLap(unittest.TestCase):
             build(self.samples)
 
     def test_fast_entry(self):
+        self.track[:, 2] = 170
         p = Lap(234, self.track)
         a = np.array([4.5, 4, 8.5, 13.5, 19, 22])
         _s, g, b = p.step(0.06, 234, a, 124, 99)
         self.assertEqual(g, 0)
         self.assertGreater(b, 150)
 
+    def test_fast_entry_skips_when_safe(self):
+        p = Lap(234, self.track)
+        a = np.array([4.5, 4, 8.5, 13.5, 19, 22])
+        _s, g, b = p.step(0.06, 234, a, 124, 99)
+        self.assertEqual(b, 0)
+        self.assertGreater(g, 0)
+
+    def test_hairpin_low_speed_brake(self):
+        self.track[:, 2] = 85
+        p = Lap(105, self.track)
+        a = np.array([5.0, 20.0, 40.0, 60.0, 68.0, 70.0])
+        _s, g, b = p.step(0.06, 105, a, 0, 0)
+        self.assertEqual(g, 0)
+        self.assertGreater(b, 150)
+
     def test_reversal(self):
         p = Lap(68, self.track)
-        a = np.array([-6.5, 11, 28.5, 38, 43.5, 46.5])
-        self.assertGreater(p.step(0.06, 68, a, 3014, -191)[0], 0)
+        # While near bearing still favors the first apex, delay cutting inside.
+        a = np.array([-2.0, 11, 28.5, 38, 43.5, 46.5])
+        self.assertLess(p.step(0.06, 68, a, 3014, -191)[0], 0)
+        # Once the car clears the first apex, turn cleanly into the second apex.
+        a_cleared = np.array([4.0, 16, 28.5, 38, 43.5, 46.5])
+        self.assertGreater(Lap(68, self.track).step(0.06, 68, a_cleared, 0, 0)[0], 0)
 
     def test_blind_straight(self):
         self.track[:, 2] = 90

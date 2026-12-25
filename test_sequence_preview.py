@@ -15,8 +15,11 @@ class TestLinked(unittest.TestCase):
         self.assertEqual(preview(a, 110)[1], 0)
 
     def test_reverse(self):
-        a = np.array([-6.5, 11, 28.5, 38, 43.5, 46.5])
+        a = np.array([-1.0, 11, 28.5, 38, 43.5, 46.5])
         cmd = Linked(68).step(0.1, 68, a, 3014, -191)
-        self.assertGreater(cmd[0], 0)
+        # Do not cut across the inside chicane island before clearing the first apex.
+        self.assertLess(cmd[0], 0)
         self.assertEqual(cmd[0], -Linked(68).step(0.1, 68, -a, 3014, 191)[0])
+        a_cleared = np.array([4.0, 16, 28.5, 38, 43.5, 46.5])
+        self.assertGreater(Linked(68).step(0.1, 68, a_cleared, 0, 0)[0], 0)
 

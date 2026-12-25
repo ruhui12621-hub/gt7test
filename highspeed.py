@@ -51,7 +51,13 @@ class Cruise:
         if a is None:
             self.report = None
             return 0, 130, 0
-        bend = 0.35 * a[0] + 0.45 * a[1] + 0.2 * a[2]
+        # In a chicane reversal (near and far bearings oppose), weight the
+        # near bearing higher so the car clears the first apex instead of
+        # cutting across the inside blue/green island.
+        if a[0] * a[2] < 0:
+            bend = 0.80 * a[0] + 0.20 * a[1]
+        else:
+            bend = 0.35 * a[0] + 0.45 * a[1] + 0.2 * a[2]
         e = offset or 0
         load = abs(
             2 * (self.v / 3.6) ** 2 * np.sin(np.deg2rad(bend)) / 68
@@ -73,7 +79,7 @@ class Cruise:
             gain = max(gain, 780)
         target = np.clip(gain * bend + trim, -31500, 31500)
         self.s = int(np.clip(target, self.s - 5000, self.s + 5000))
-        gas = int(np.interp(load, [0, 0.65, 1, 1.6], [255, 245, 185, 105]))
+        gas = int(np.interp(load, [0, 0.85, 1.15, 1.6], [255, 255, 200, 120]))
         # Avoid accelerating into a second apex while near bearing crosses zero.
         spread = abs(a[4] - a[0])
         if abs(a[4]) > 38 and spread > 29 and self.v > 100:

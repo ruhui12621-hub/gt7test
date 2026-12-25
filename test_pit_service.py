@@ -1,0 +1,40 @@
+import unittest
+
+from pit_service import drain_latest_packet, plan_pit_service
+
+
+class _FakeTel:
+    def __init__(self, pkts):
+        self._pkts = list(pkts)
+
+    def poll(self):
+        return self._pkts.pop(0) if self._pkts else None
+
+
+class TestPitService(unittest.TestCase):
+    def test_two_laps_left_refuels_to_exact_target(self):
+        plan = plan_pit_service(fuel_pct=11.0, laps_left=2, fuel_per_lap=18.5, reserve_pct=8.0)
+        self.assertTrue(plan["change_tires"])
+        self.assertFalse(plan["skip_refuel"])
+        self.assertAlmostEqual(plan["target_fuel_pct"], 45.0, delta=0.1)
+
+    def test_enough_fuel_skips_refuel(self):
+        plan = plan_pit_service(fuel_pct=65.0, laps_left=2, fuel_per_lap=18.5, reserve_pct=8.0)
+        self.assertTrue(plan["skip_refuel"])
+        self.assertEqual(plan["target_fuel_pct"], 0.0)
+
+
+    def test_r92cp_three_laps_left_target(self):
+        plan = plan_pit_service(fuel_pct=7.0, laps_left=3, fuel_per_lap=23.0, reserve_pct=6.0)
+        self.assertTrue(plan["change_tires"])
+        self.assertAlmostEqual(plan["target_fuel_pct"], 75.0, delta=0.1)
+
+    def test_drain_latest_packet_discards_stale_backlog(self):
+        tel = _FakeTel([{"fuel_pct": 10.0}, {"fuel_pct": 45.0}, {"fuel_pct": 76.2}])
+        pkt = drain_latest_packet(tel)
+        self.assertEqual(pkt["fuel_pct"], 76.2)
+        self.assertIsNone(drain_latest_packet(tel))
+
+
+if __name__ == "__main__":
+    unittest.main()

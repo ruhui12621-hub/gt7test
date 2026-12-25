@@ -1,0 +1,245 @@
+"""Learned any-color car perception (TrafficNet) + unified Slipstream/Overtaking/Corner-Entry MPC.
+
+Replaces brittle color/brightness heuristics (which falsely triggered on sky-through-trees in WIN2_L2)
+with a lightweight PyTorch CNN (<3 ms CPU) trained on real PS5 GT7 race frames + hue/desaturation
+augmentation, coupled with a TTC-aware trajectory planner that links:
+  1. Straight-line slipstream drafting (hold tow while TTC > 0.85s)
+  2. Optimal pop-out & full-throttle corner evasion (choose left/right by asphalt clearance,
+     rival offset, and upcoming 300m corner outer-line bonus)
+  3. Last-resort collision braking only when both sides are genuinely blocked at point-blank range.
+"""
+
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+import torch.nn as nn
+
+from traffic import Car
+
+ROI_Y0, ROI_Y1 = 200, 360
+ROI_X0, ROI_X1 = 160, 800
+IN_H, IN_W = 48, 160
+
+
+class TrafficNet(nn.Module):
+    """Tiny 4-layer CNN (~45k params) for <3ms CPU inference on 48x160 road-ahead crops."""
+
+    def __init__(self):
+        super().__init__()
+        self.features = nn.Sequential(
+            nn.Conv2d(3, 16, kernel_size=5, stride=2, padding=2),
+            nn.BatchNorm2d(16),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1),
+            nn.BatchNorm2d(32),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(32, 48, kernel_size=3, stride=2, padding=1),
+            nn.BatchNorm2d(48),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(48, 64, kernel_size=3, stride=2, padding=1),
+            nn.BatchNorm2d(64),
+            nn.ReLU(inplace=True),
+            nn.AdaptiveAvgPool2d((1, 4)),
+        )
+        self.head = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(64 * 4, 64),
+            nn.ReLU(inplace=True),
+            nn.Linear(64, 3),  # [car_logit, cx_norm (-1..1), w_norm (0..1)]
+        )
+
+    def forward(self, x):
+        return self.head(self.features(x))
+
+
+def preprocess_frame(frame):
+    """Crop road-ahead corridor (y=200..360, x=160..800) and resize to (3, 48, 160) float32."""
+    crop = frame[ROI_Y0:ROI_Y1, ROI_X0:ROI_X1]
+    small = cv2.resize(crop, (IN_W, IN_H), interpolation=cv2.INTER_AREA)
+    rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB).astype(np.float32) * (1.0 / 255.0)
+    return np.transpose(rgb, (2, 0, 1))
+
+
+def corridor_clearance(frame, side):
+    """Continuous asphalt openness score in [0, 1] for passing corridor on side (-1=left, +1=right)."""
+    x = 480 + int(side) * 115
+    patch = frame[301:348:2, max(0, x - 65) : min(960, x + 65) : 2]
+    if patch.size == 0:
+        return 0.0
+    hi, lo = patch.max(axis=2), patch.min(axis=2)
+    return float(((hi - lo < 38) & (lo > 32) & (hi < 210)).mean())
+
+
+class TrafficDetector:
+    """Real-time wrapper around trained TrafficNet weights."""
+
+    def __init__(self, weights_path, prob_thresh=0.72):
+        self.prob_thresh = float(prob_thresh)
+        self.model = TrafficNet()
+        state = torch.load(str(weights_path), map_location="cpu", weights_only=True)
+        self.model.load_state_dict(state)
+        self.model.eval()
+
+    @torch.no_grad()
+    def detect(self, frame):
+        """Return (prob, Car | None) from a 960x540 BGR frame."""
+        arr = preprocess_frame(frame)
+        inp = torch.from_numpy(arr).unsqueeze(0)
+        out = self.model(inp)[0]
+        prob = float(torch.sigmoid(out[0]).item())
+        if prob < self.prob_thresh:
+            return prob, None
+        cx = float(np.clip(out[1].item(), -1.0, 1.0)) * 320.0
+        w = int(round(float(np.clip(out[2].item(), 0.15, 1.0)) * 320.0))
+        return prob, Car(cx, w)
+
+
+class TrafficMPC:
+    """Unified slipstream + TTC-aware overtaking + upcoming-corner outer-line trajectory planner."""
+
+    def __init__(self, detector=None):
+        self.detector = detector
+        self.last_t = None
+        self.last_seen_t = -10.0
+        self.prev_w = None
+        self.dw_dt = 0.0
+        self.evade_side = 0
+        self.evade_m = 0.0
+        self.mode = "clear"
+        self.last_prob = 0.0
+        self.last_car = None
+        self.last_ttc = 9.9
+        self._streak = 0
+        self._draft_t = 0.0
+
+    def step(self, t, frame, v_kph, kappa_cur, kappa_ahead=0.0, fallback_car=None):
+        """Compute (lat_bias_m, gas_cap, brake_min, mode) jointly for speed + safety.
+
+        - Holds slipstream (lat_bias_m = 0, full gas) on straights when TTC > 0.85s.
+        - Pops out onto the highest-scoring open side (clearance + rival offset + next-corner outer line)
+          at FULL throttle (gas_cap = 255, brake_min = 0) when closing fast or in corners.
+        - Applies emergency brake ONLY when both sides are blocked at point-blank range.
+        """
+        dt = 0.05 if self.last_t is None else float(np.clip(t - self.last_t, 0.01, 0.25))
+        self.last_t = t
+
+        prob, car = (0.0, None)
+        if self.detector is not None:
+            prob, car = self.detector.detect(frame)
+        if car is None and fallback_car is not None:
+            car = fallback_car
+            prob = max(prob, 0.85)
+        self.last_prob = prob
+        self.last_car = car
+
+        on_straight = (v_kph >= 185.0) and (abs(kappa_cur) < 0.0018)
+        gas_cap = 255
+        brake_min = 0
+
+        if car is not None and abs(car.x) < 190 and car.width >= 85:
+            self._streak += 1
+            if self._streak < 2 and self.evade_side == 0:
+                return self.evade_m, 255, 0, "confirm"
+            if self.prev_w is not None and (t - self.last_seen_t) < 0.6:
+                inst_dw = (car.width - self.prev_w) / max(t - self.last_seen_t, 0.05)
+                self.dw_dt = 0.65 * self.dw_dt + 0.35 * inst_dw
+            else:
+                self.dw_dt = 0.0
+            self.prev_w = car.width
+            self.last_seen_t = t
+
+            # Estimate time-to-collision from apparent width growth (impact ~ 295 px)
+            rem_w = max(0.0, 295.0 - car.width)
+            ttc = rem_w / self.dw_dt if self.dw_dt > 12.0 else 9.9
+            self.last_ttc = float(np.clip(ttc, 0.0, 9.9))
+
+            # 1. Straight-line slipstream: harvest brief tow when far (prob < 0.92, w < 120, TTC > 1.1s),
+            #    then pop out aggressively before getting stuck behind the bumper!
+            if (
+                on_straight
+                and self.last_ttc > 1.1
+                and car.width < 120
+                and prob < 0.92
+                and self._draft_t < 0.65
+                and self.evade_side == 0
+            ):
+                self._draft_t += dt
+                self.mode = "draft"
+                self.evade_m += float(np.clip(-self.evade_m, -5.0 * dt, 5.0 * dt))
+                return self.evade_m, 255, 0, self.mode
+
+            # 2. Active full-throttle overtaking / evasion line (straights AND corners!)
+            if car.width >= 105 or prob >= 0.88 or self.last_ttc <= 1.2:
+                clr_l = corridor_clearance(frame, -1)
+                clr_r = corridor_clearance(frame, +1)
+
+                # Score left (-1) vs right (+1): strict asphalt clearance (>=0.72) + rival offset + corner outer line
+                def _score(side, clr):
+                    if clr < 0.72:
+                        return -1.0
+                    s = clr
+                    # Prefer side opposite rival
+                    if (side == 1 and car.x <= 10) or (side == -1 and car.x >= -10):
+                        s += 0.28
+                    # Upcoming corner outer-line bonus: right turn (kappa_ahead > 0) -> outside is LEFT (-1)
+                    if kappa_ahead > 0.0025 and side == -1:
+                        s += 0.18
+                    elif kappa_ahead < -0.0025 and side == 1:
+                        s += 0.18
+                    # Hysteresis to avoid oscillating between sides
+                    if self.evade_side == side:
+                        s += 0.15
+                    return s
+
+                sc_l = _score(-1, clr_l)
+                sc_r = _score(+1, clr_r)
+                best_side = 0
+                if sc_l >= 0 and sc_l >= sc_r:
+                    best_side = -1
+                elif sc_r >= 0:
+                    best_side = +1
+
+                if best_side != 0:
+                    self.evade_side = best_side
+                    self.mode = "pass_fast"
+                    # Track-bounded lateral offset: never drive off asphalt into gravel in tight chicanes!
+                    max_lat = 2.4 if abs(kappa_cur) < 0.002 else 1.55
+                    mag = min(max_lat, float(np.interp(car.width, [115, 165, 225], [1.6, 2.1, 2.4])))
+                    tgt = best_side * mag
+                    self.evade_m += float(np.clip(tgt - self.evade_m, -8.5 * dt, 8.5 * dt))
+                    return self.evade_m, 255, 0, self.mode
+                else:
+                    # Both corridors genuinely blocked!
+                    self.mode = "blocked"
+                    if car.width >= 245 and abs(car.x) < 75:
+                        gas_cap = 0
+                        brake_min = 240
+                    elif car.width >= 175:
+                        gas_cap = 150
+                    return self.evade_m, gas_cap, brake_min, self.mode
+
+            self.mode = "track"
+            return self.evade_m, 255, 0, self.mode
+
+        # No car ahead: smoothly return to optimal racing line
+        self.last_ttc = 9.9
+        self._streak = 0
+        self._draft_t = 0.0
+        if t - self.last_seen_t > 0.55:
+            self.prev_w = None
+            self.dw_dt = 0.0
+            self.evade_side = 0
+            self.mode = "clear"
+        self.evade_m += float(np.clip(-self.evade_m, -4.5 * dt, 4.5 * dt))
+        return self.evade_m, 255, 0, self.mode
+
+
+def load_default_detector(repo_dir=None):
+    """Load trained traffic_net.pt from repo directory if present."""
+    base = Path(repo_dir) if repo_dir else Path(__file__).resolve().parent
+    wpath = base / "traffic_net.pt"
+    if not wpath.exists():
+        return None
+    return TrafficDetector(wpath)

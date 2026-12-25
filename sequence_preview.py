@@ -35,10 +35,10 @@ class Linked(Cruise):
             return cmd
         s, g, b = cmd
         target, distance = preview(a, self.v)
-        # Anticipate changes of direction, limiting the effect of line markers.
-        if a[1] * a[3] < 0 and abs(a[3]) > 10:
+        # Anticipate direction changes at high speed, but don't cut inside slow chicane islands.
+        if a[1] * a[3] < 0 and abs(a[3]) > 10 and (self.v >= 145 or abs(a[0]) < 3):
             self.s = s = int(
-                np.clip(s + np.clip(175 * a[3], -4300, 4300), -31500, 31500)
+                np.clip(s + np.clip(90 * a[3], -2200, 2200), -31500, 31500)
             )
         if self.hazard >= 2 and distance > 55 and self.v > target + 6:
             g, b = 0, max(b, 180)
@@ -49,6 +49,6 @@ class Linked(Cruise):
             and abs(a[2]) < 18
             and abs(a[4]) < 33
         ):
-            g, b = 125, 0
+            g, b = 215, 0
         self.report += (round(target), round(distance))
         return s, g, b

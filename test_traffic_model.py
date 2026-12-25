@@ -1,0 +1,69 @@
+import unittest
+
+import numpy as np
+import torch
+
+from traffic import Car
+from traffic_model import TrafficMPC, TrafficNet, corridor_clearance, preprocess_frame
+
+
+def _asphalt_frame():
+    """Create a 960x540 neutral asphalt frame where both passing corridors are open."""
+    im = np.full((540, 960, 3), 90, dtype=np.uint8)
+    return im
+
+
+class TrafficModelTest(unittest.TestCase):
+    def test_network_forward_shape(self):
+        net = TrafficNet().eval()
+        im = _asphalt_frame()
+        arr = preprocess_frame(im)
+        self.assertEqual(arr.shape, (3, 48, 160))
+        with torch.no_grad():
+            out = net(torch.from_numpy(arr).unsqueeze(0))
+        self.assertEqual(tuple(out.shape), (1, 3))
+
+    def test_mpc_holds_slipstream_on_straight_when_far(self):
+        mpc = TrafficMPC(detector=None)
+        im = _asphalt_frame()
+        mpc.step(0.0, im, v_kph=240.0, kappa_cur=0.0, kappa_ahead=0.0, fallback_car=Car(0.0, 105))
+        lat, gas, brk, mode = mpc.step(
+            0.05, im, v_kph=240.0, kappa_cur=0.0, kappa_ahead=0.0, fallback_car=Car(0.0, 105)
+        )
+        self.assertEqual(mode, "draft")
+        self.assertAlmostEqual(lat, 0.0, places=3)
+        self.assertEqual(gas, 255)
+        self.assertEqual(brk, 0)
+
+    def test_mpc_takes_full_throttle_outer_line_in_corner(self):
+        mpc = TrafficMPC(detector=None)
+        im = _asphalt_frame()
+        # Car centered ahead in corner; upcoming RIGHT turn (kappa_ahead > 0) -> LEFT (-1) outer line, bounded <= 1.55m!
+        mpc.step(0.0, im, v_kph=140.0, kappa_cur=0.005, kappa_ahead=0.006, fallback_car=Car(0.0, 160))
+        lat, gas, brk, mode = mpc.step(
+            0.05, im, v_kph=140.0, kappa_cur=0.005, kappa_ahead=0.006, fallback_car=Car(0.0, 160)
+        )
+        self.assertEqual(mode, "pass_fast")
+        self.assertLess(lat, -0.2)
+        self.assertGreaterEqual(lat, -1.55)
+        self.assertEqual(gas, 255)
+        self.assertEqual(brk, 0)
+
+    def test_mpc_brakes_only_when_both_sides_blocked(self):
+        mpc = TrafficMPC(detector=None)
+        # Bright saturated red wall blocking both passing corridors
+        im = np.zeros((540, 960, 3), dtype=np.uint8)
+        im[:, :, 2] = 240
+        self.assertLess(corridor_clearance(im, -1), 0.1)
+        self.assertLess(corridor_clearance(im, +1), 0.1)
+        mpc.step(0.0, im, v_kph=140.0, kappa_cur=0.004, kappa_ahead=0.0, fallback_car=Car(0.0, 260))
+        _, gas, brk, mode = mpc.step(
+            0.05, im, v_kph=140.0, kappa_cur=0.004, kappa_ahead=0.0, fallback_car=Car(0.0, 260)
+        )
+        self.assertEqual(mode, "blocked")
+        self.assertEqual(gas, 0)
+        self.assertGreaterEqual(brk, 200)
+
+
+if __name__ == "__main__":
+    unittest.main()

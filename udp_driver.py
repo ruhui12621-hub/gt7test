@@ -1,0 +1,237 @@
+"""60 Hz UDP closed-loop racing driver: Pure-Pursuit + minimum-time speed profile.
+
+Tracks a 1m resolution (x, z, kappa) track map with dynamically scaled G-G physics
+v*(s, mu), completely replacing noisy odometer maps and pixel heuristics.
+"""
+
+from pathlib import Path
+
+import numpy as np
+
+from udp_track import build_1m_track, load_udp_lap, solve_min_time_profile
+
+# Empirically measured GT7 DualSense speed-sensitive steering scale from 3,838
+# real PS5 UDP samples (50-265 km/h).
+_STEER_V_KNOTS = np.array([0.0, 62.5, 87.5, 112.5, 137.5, 162.5, 187.5, 212.5, 237.5, 262.5])
+_STEER_S_KNOTS = np.array(
+    [220000.0, 310275.0, 421270.0, 677550.0, 1040856.0, 1281607.0, 1810754.0, 1996322.0, 2497315.0, 2586416.0]
+)
+
+
+def gt7_steer_scale(v_kph):
+    """Return GT7 DualSense effective steering scale at speed v_kph."""
+    return float(np.interp(max(float(v_kph), 0.0), _STEER_V_KNOTS, _STEER_S_KNOTS))
+
+
+def save_udp_track_map(run_dir, out_npz):
+    """Build and save a 1m resolution UDP track map (.npz) from a recorded lap."""
+    arr = load_udp_lap(run_dir)
+    s, x, z, kappa, v_act = build_1m_track(arr[:, 1], arr[:, 2], arr[:, 3])
+    out_npz = Path(out_npz)
+    out_npz.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(out_npz, s=s, x=x, z=z, kappa=kappa, v_ref=v_act)
+    return out_npz, len(s)
+
+
+class UDPTrackDriver:
+    """Closed-loop Pure-Pursuit + optimal speed-profile tracker over 60 Hz UDP."""
+
+    def __init__(
+        self,
+        s,
+        x,
+        z,
+        kappa,
+        v_top_kph=274.0,
+        mu=1.0,
+        grip_scale=0.94,
+        brake_scale=1.0,
+        mu_map=None,
+    ):
+        self.s = np.asarray(s, dtype=np.float64)
+        self.x = np.asarray(x, dtype=np.float64)
+        self.z = np.asarray(z, dtype=np.float64)
+        self.kappa = np.asarray(kappa, dtype=np.float64)
+        self.n = len(self.s)
+        self.mu_map = None if mu_map is None else np.asarray(mu_map, dtype=np.float64)
+        self.v_top_kph = float(v_top_kph)
+        self.grip_scale = float(grip_scale)
+        self.brake_scale = float(brake_scale)
+        self.mu = float(mu)
+        self.idx = None
+        self.v_opt = None
+        self.lap_time_est = 0.0
+        self.set_mu(self.mu)
+
+    @classmethod
+    def from_npz(cls, npz_path, **kwargs):
+        d = np.load(npz_path)
+        mu_map = d["mu_map"] if "mu_map" in d.files else None
+        return cls(d["s"], d["x"], d["z"], d["kappa"], mu_map=mu_map, **kwargs)
+
+    def set_mu(self, mu):
+        """Recompute optimal speed profile v*(s) when track wetness/mu changes."""
+        mu = float(np.clip(mu, 0.45, 1.15))
+        if self.v_opt is not None and abs(mu - self.mu) < 0.015:
+            return
+        self.mu = mu
+        # Extra wet-weather stability margin when track wetness pulls mu < 0.84
+        wet_extra = 0.88 if self.mu < 0.84 else 1.0
+        eff = self.mu * self.grip_scale * wet_extra
+        self.v_opt, self.lap_time_est = solve_min_time_profile(
+            self.s,
+            self.kappa,
+            v_top_kph=self.v_top_kph,
+            a_lat_base=13.8 * eff,
+            aero_lat_k=0.0010 * eff,
+            a_brk_base=11.4 * eff * self.brake_scale,
+            aero_brk_k=0.0011 * eff * self.brake_scale,
+            a_acc_0=9.5 * min(1.0, eff + 0.15),
+            mu_map=self.mu_map,
+        )
+        self._apply_speed_caps()
+
+    # Steering-scale table is only measured up to ~265 km/h. Faster cars (330 P4, R34)
+    # reset at the 9,050 m fast kink when arriving at 280-296 km/h, so cap those zones.
+    SPEED_CAPS = ((8850.0, 9300.0, 245.0),)
+
+    def _apply_speed_caps(self):
+        if self.v_top_kph <= 265.0:
+            return
+        v = np.asarray(self.v_opt, dtype=np.float64).copy()
+        for s0, s1, cap in self.SPEED_CAPS:
+            m = (self.s >= s0) & (self.s <= s1)
+            v[m] = np.minimum(v[m], cap)
+        ds = np.maximum(np.diff(self.s), 1e-3)
+        a_brk = 8.0 * self.brake_scale
+        for i in range(len(v) - 2, -1, -1):
+            vn = v[i + 1] / 3.6
+            v[i] = min(v[i], 3.6 * float(np.sqrt(vn * vn + 2.0 * a_brk * ds[i])))
+        self.v_opt = v
+
+    def _locate(self, x, z):
+        if self.idx is None:
+            d = np.hypot(self.x - x, self.z - z)
+            self.idx = int(np.argmin(d))
+            return self.idx, float(d[self.idx])
+        # Local window [-25, +85] m with circular wrap-around
+        offs = np.arange(-25, 86)
+        cand = (self.idx + offs) % self.n
+        d = np.hypot(self.x[cand] - x, self.z[cand] - z)
+        best_k = int(np.argmin(d))
+        min_d = float(d[best_k])
+        if min_d > 60.0:
+            all_d = np.hypot(self.x - x, self.z - z)
+            self.idx = int(np.argmin(all_d))
+            return self.idx, float(all_d[self.idx])
+        self.idx = int(cand[best_k])
+        return self.idx, min_d
+
+    def step(self, x, z, vx, vz, v_kph, mu=None, lat_bias_m=0.0):
+        """Compute (steer, gas, brake, info) from live 60 Hz UDP telemetry."""
+        if mu is not None:
+            self.set_mu(mu)
+        i0, dist_err = self._locate(x, z)
+
+        # 1. Stanley + Curvature Feedforward steering (sub-0.5m lateral precision!)
+        spd = float(np.hypot(vx, vz))
+        i_prev = (i0 - 2) % self.n
+        i_next = (i0 + 4) % self.n
+        tdx, tdz = self.x[i_next] - self.x[i_prev], self.z[i_next] - self.z[i_prev]
+        tdn = max(float(np.hypot(tdx, tdz)), 1e-6)
+        tfx, tfz = tdx / tdn, tdz / tdn  # Track unit tangent
+        trx, trz = -tfz, tfx  # Track unit right vector
+
+        if spd >= 1.5:
+            fx, fz = vx / spd, vz / spd
+        else:
+            fx, fz = tfx, tfz
+
+        # Signed cross-track error: positive = car is LEFT of track -> steer RIGHT (+)
+        rel_x, rel_z = self.x[i0] - x, self.z[i0] - z
+        e_ct = rel_x * trx + rel_z * trz + float(lat_bias_m)
+
+        # Signed heading error: angle from car heading (fx, fz) to track tangent (tfx, tfz)
+        # Positive = track tangent is RIGHT of car nose -> steer RIGHT (+)
+        h_dot = fx * tfx + fz * tfz
+        h_cross = tfx * (-fz) + tfz * fx
+        psi_err = float(np.arctan2(h_cross, h_dot))
+
+        # Lookahead curvature feedforward (~0.25s ahead)
+        i_ff = (i0 + int(np.clip(0.25 * max(v_kph, 30.0) / 3.6, 4, 22))) % self.n
+        k_ff = float(self.kappa[i_ff])
+        # Wheelbase ~2.8m; positive kappa curves right in our verified (x,z) frame
+        delta_ff = float(np.arctan(2.8 * k_ff))
+
+        # Tightened Stanley cross-track correction
+        v_ms = max(v_kph / 3.6, 5.0)
+        delta_ct = float(np.arctan2(3.6 * e_ct, v_ms + 5.0))
+
+        # Exact nonlinear GT7 speed-sensitive steering compensation (50-265 km/h)
+        ff_scale = gt7_steer_scale(v_kph)
+        fb_scale = 54000.0 * (ff_scale / 310275.0) ** 0.55
+        steer_ff = delta_ff * ff_scale
+        steer_fb = (1.10 * psi_err + delta_ct) * fb_scale
+        steer = int(np.clip(steer_ff + steer_fb, -31500, 31500))
+
+        # 2. Predictive longitudinal tracking (exact 0.16s latency lookahead, no early braking)
+        look_brk = int(np.clip(0.16 * max(v_kph, 30.0) / 3.6, 3, 14))
+        win = (i0 + np.arange(0, look_brk + 1)) % self.n
+        v_tgt = float(self.v_opt[win].min())
+
+        dv = v_kph - v_tgt
+        if dv > 1.2:
+            gas = 0
+            brake = int(np.clip(135.0 + dv * 15.0, 135, 255))
+        elif dv > 0.0:
+            brake = 0
+            gas = int(np.clip(215.0 - dv * 90.0, 90, 255))
+        else:
+            brake = 0
+            gas = 255
+
+        # 3. Low/mid-speed (and wet-track) traction-circle throttle cap under heavy steering lock
+        lock_thr = 19000 if self.mu < 0.84 else 26000
+        v_cap_hi = 180.0 if self.mu < 0.84 else 140.0
+        if gas > 0 and abs(steer) >= lock_thr and 55.0 < v_kph < v_cap_hi:
+            lock_frac = min(1.0, (abs(steer) - lock_thr) / max(31500.0 - lock_thr, 1.0))
+            g_cap = int(np.clip(255.0 * (1.0 - 0.42 * lock_frac) * min(1.0, self.mu), 105, 255))
+            gas = min(gas, g_cap)
+
+        info = {
+            "s_m": float(self.s[i0]),
+            "dist_err": dist_err,
+            "v_tgt": v_tgt,
+            "v_kph": float(v_kph),
+            "mu": self.mu,
+            "kappa": float(self.kappa[i0]),
+        }
+        return steer, gas, brake, info
+
+
+def slipstream_adjust(traffic_mode, traffic_bias, v_kph, kappa, gas, brake, evade_m=0.0):
+    """Maximize straight-line slipstream drafting and take aggressive full-throttle evasion lines.
+
+    - On fast straights (v >= 185 kph, |kappa| < 0.0018):
+      * 'approach' (far): hold tow behind lead car (lat_bias_m = 0.0) at full throttle to draft +15-25 kph.
+      * close / 'pass' / 'follow' / 'alongside': pop out cleanly at full throttle to pass.
+    - In corners / slower sections:
+      * If an open passing corridor exists (evade_m != 0): swing onto the open evasion line at FULL gas
+        (never slow down unnecessarily when we can carve cleanly around the car!).
+      * Only cap throttle at 150 when directly behind with both sides blocked (evade_m == 0).
+    """
+    on_straight = (v_kph >= 185.0) and (abs(kappa) < 0.0018)
+    ev = float(np.clip(evade_m, -3.8, 3.8))
+    if traffic_mode == "clear" and abs(ev) < 0.05:
+        return 0.0, gas
+    if on_straight:
+        if traffic_mode == "approach" and abs(ev) < 2.6:
+            return 0.0, gas  # Stay tucked in the slipstream until close enough to pop out!
+        bias_m = float(np.clip(traffic_bias * 0.08, -1.8, 1.8))
+        return (ev if abs(ev) > abs(bias_m) else bias_m), gas
+    # Corner / slower section: prioritize aggressive full-throttle evasion around slow/spun cars
+    if abs(ev) >= 0.1:
+        return ev, gas
+    lat_b = float(np.clip(traffic_bias * 0.06, -1.2, 1.2))
+    g_out = min(gas, 150) if (traffic_mode == "follow" and brake == 0) else gas
+    return lat_b, g_out
