@@ -429,7 +429,8 @@ def run_60hz_session(
                 # cap speed at 122..132 km/h for 300m so the car merges smoothly before Dunlop Chicane
                 cur_lap_id = int(pkt.get("lap", 0))
                 if (
-                    pit_exit_merge_lap != cur_lap_id
+                    cur_lap_id >= 2
+                    and pit_exit_merge_lap != cur_lap_id
                     and 350.0 <= s_m <= 900.0
                     and u_info["dist_err"] > 2.5
                     and (t < 1.5 or pkt["speed_kph"] < 140.0)
