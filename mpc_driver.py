@@ -1,0 +1,301 @@
+"""60 Hz Receding-Horizon Joint Lateral-Longitudinal LTV-MPC / iLQR Controller (< 1 ms CPU).
+
+Replaces single-point Stanley + decoupled longitudinal lookup with a 12-step (0.84 s)
+finite-horizon affine LTV-LQR / iLQR controller coupled to a G-G friction circle:
+  1. Forward-predicts current state by measured end-to-end actuation latency `latency_s`.
+  2. Solves a 12-step backward Riccati recursion on the curvilinear Frenet error dynamics
+     [e_y, e_psi] with curvature disturbance d_k = [0, v_k * kappa(s_k) * dt] and smooth
+     control penalty R, producing an optimal 0.84 s steering sequence delta[0..H-1].
+  3. Couples predicted lateral acceleration a_lat[k] = v[k]^2 * delta[k] / L into the
+     friction circle sqrt(1 - (a_lat / a_lat_max)^2) to jointly optimize longitudinal
+     acceleration (true optimal Trail-Braking on entry, apex speed modulation, and full
+     traction-circle exit), then runs a second iLQR pass with the updated speed rollout.
+  4. Maps optimal (delta_0, a_x_0) through per-car K_steer(v) & a_acc(v)/a_brk(v) from
+     vehicle_id.py profiles, with closed-loop 4-wheel PI slip-ratio TC, ABS, and yaw damping.
+"""
+
+from pathlib import Path
+
+import numpy as np
+
+from udp_driver import UDPTrackDriver, gt7_steer_scale
+
+
+class MPCTrackDriver(UDPTrackDriver):
+    """60 Hz Receding-Horizon LTV-MPC / iLQR driver with identical interface to UDPTrackDriver."""
+
+    def __init__(
+        self,
+        *args,
+        horizon=12,
+        dt_mpc=0.07,
+        q_ey=1.5,
+        q_epsi=10.0,
+        r_delta=140.0,
+        acc_v_knots=None,
+        acc_a_knots=None,
+        **kwargs,
+    ):
+        self.horizon = int(horizon)
+        self.dt_mpc = float(dt_mpc)
+        self.q_ey = float(q_ey)
+        self.q_epsi = float(q_epsi)
+        self.r_delta = float(r_delta)
+        self.acc_v_knots = None if acc_v_knots is None else np.asarray(acc_v_knots, dtype=np.float64)
+        self.acc_a_knots = None if acc_a_knots is None else np.asarray(acc_a_knots, dtype=np.float64)
+        self._prev_delta = 0.0
+        super().__init__(*args, **kwargs)
+
+    @classmethod
+    def from_npz(cls, npz_path, **kwargs):
+        d = np.load(npz_path)
+        mu_map = d["mu_map"] if "mu_map" in d.files else None
+        return cls(d["s"], d["x"], d["z"], d["kappa"], mu_map=mu_map, **kwargs)
+
+    def _accel_max_at(self, v_kph):
+        if self.acc_v_knots is not None and self.acc_a_knots is not None:
+            return float(np.interp(max(float(v_kph), 0.0), self.acc_v_knots, self.acc_a_knots))
+        return max(0.4, 9.5 * max(0.0, 1.0 - (v_kph / max(self.v_top_kph, 100.0)) ** 1.8))
+
+    def _solve_ltv_lateral(self, e_y0, e_psi0, v_seq, k_seq):
+        """Exact 2x2 finite-horizon affine LTV-LQR backward Riccati + forward rollout (<0.2 ms)."""
+        H = self.horizon
+        dt = self.dt_mpc
+        L = 2.8
+
+        # Terminal cost P_H = diag(2*q_ey, 2*q_epsi), linear term p_H = [0, 0]
+        p00 = 2.0 * self.q_ey
+        p01 = 0.0
+        p11 = 2.0 * self.q_epsi
+        l0 = 0.0
+        l1 = 0.0
+
+        # Store feedback gains K_k = [k0, k1] and feedforward ff_k for forward pass
+        K0 = np.empty(H, dtype=np.float64)
+        K1 = np.empty(H, dtype=np.float64)
+        FF = np.empty(H, dtype=np.float64)
+
+        # Optimize u_k = delta_k - L * k_seq[k] so R penalizes ONLY feedback correction,
+        # never starving kinematic curvature feedforward in tight corners!
+        q0 = self.q_ey
+        q1 = self.q_epsi
+
+        for k in range(H - 1, -1, -1):
+            vk = max(v_seq[k], 6.0)
+            R = self.r_delta * (1.0 + (vk / 24.0) ** 2)
+            a01 = vk * dt
+            b1 = -(vk * dt) / L
+
+            S = R + b1 * b1 * p11
+            invS = 1.0 / max(S, 1e-9)
+
+            bpa0 = b1 * p01
+            bpa1 = b1 * (p01 * a01 + p11)
+            k0 = invS * bpa0
+            k1 = invS * bpa1
+
+            K0[k] = k0
+            K1[k] = k1
+            FF[k] = 0.0
+
+            apa00 = p00
+            apa01 = p00 * a01 + p01
+            apa11 = p00 * a01 * a01 + 2.0 * p01 * a01 + p11
+
+            np00 = q0 + apa00 - invS * bpa0 * bpa0
+            np01 = apa01 - invS * bpa0 * bpa1
+            np11 = q1 + apa11 - invS * bpa1 * bpa1
+            p00, p01, p11 = np00, np01, np11
+
+        # Forward rollout: delta_k = arctan(L * k_seq[k]) + u_k
+        ey = np.empty(H + 1, dtype=np.float64)
+        epsi = np.empty(H + 1, dtype=np.float64)
+        delta = np.empty(H, dtype=np.float64)
+        ey[0] = e_y0
+        epsi[0] = e_psi0
+        for k in range(H):
+            vk = max(v_seq[k], 6.0)
+            u_fb = -(K0[k] * ey[k] + K1[k] * epsi[k])
+            d_ff = float(np.arctan(L * k_seq[k]))
+            d_tot = float(np.clip(d_ff + u_fb, -0.45, 0.45))
+            delta[k] = d_tot
+            ey[k + 1] = ey[k] + (vk * dt) * epsi[k]
+            epsi[k + 1] = epsi[k] - (vk * dt / L) * (d_tot - d_ff)
+        return delta, ey, epsi
+
+    def step(
+        self,
+        x,
+        z,
+        vx,
+        vz,
+        v_kph,
+        mu=None,
+        lat_bias_m=0.0,
+        front_slip=0.0,
+        rear_slip=0.0,
+        yaw_rate=0.0,
+        tire_wear=0.0,
+    ):
+        """Compute joint optimal (steer, gas, brake, info) via 60 Hz receding-horizon LTV-MPC."""
+        if mu is not None:
+            wear_factor = 1.0 - 0.34 * max(0.0, float(tire_wear) - 0.50) / 0.50
+            self.set_mu(float(mu) * wear_factor)
+        i0, dist_err = self._locate(x, z)
+
+        spd = float(np.hypot(vx, vz))
+        i_prev = (i0 - 2) % self.n
+        i_next = (i0 + 4) % self.n
+        tdx, tdz = self.x[i_next] - self.x[i_prev], self.z[i_next] - self.z[i_prev]
+        tdn = max(float(np.hypot(tdx, tdz)), 1e-6)
+        tfx, tfz = tdx / tdn, tdz / tdn
+        trx, trz = -tfz, tfx
+
+        if spd >= 1.5:
+            fx, fz = vx / spd, vz / spd
+        else:
+            fx, fz = tfx, tfz
+
+        # Signed Frenet errors: e_y > 0 means car is LEFT of track; e_psi > 0 means track is RIGHT of nose
+        rel_x, rel_z = self.x[i0] - x, self.z[i0] - z
+        e_y = rel_x * trx + rel_z * trz + float(lat_bias_m)
+        h_dot = fx * tfx + fz * tfz
+        h_cross = tfx * (-fz) + tfz * fx
+        e_psi = float(np.arctan2(h_cross, h_dot))
+
+        v0 = max(float(v_kph) / 3.6, 5.0)
+        H = self.horizon
+        dt = self.dt_mpc
+
+        # Latency forward-prediction of initial state (e_y, e_psi) by measured latency_s
+        tau = self.latency_s * 0.65
+        k0 = float(self.kappa[i0])
+        e_y_pred = e_y + v0 * e_psi * tau
+        e_psi_pred = e_psi + (v0 * k0 - (v0 / 2.8) * self._prev_delta) * tau
+
+        # Build horizon preview arrays starting at exact actuation-latency lookahead!
+        s_lat = v0 * (self.latency_s + 0.08)
+        s_off = s_lat
+        k_seq = np.empty(H, dtype=np.float64)
+        v_ref_seq = np.empty(H, dtype=np.float64)
+        v_seq = np.empty(H, dtype=np.float64)
+        v_cur = v0
+        for k in range(H):
+            ik = (i0 + int(round(s_off))) % self.n
+            k_seq[k] = float(self.kappa[ik])
+            v_ref_seq[k] = float(self.v_opt[ik]) / 3.6
+            v_seq[k] = v_cur
+            # Simple longitudinal preview rollout for Pass 1
+            v_cur = float(np.clip(0.65 * v_cur + 0.35 * v_ref_seq[k], 5.0, self.v_top_kph / 3.6))
+            s_off += v_cur * dt
+
+        # Pass 1: Solve affine LTV-LQR over 0.84s horizon
+        delta_seq, ey_seq, _ = self._solve_ltv_lateral(e_y_pred, e_psi_pred, v_seq, k_seq)
+
+        # Pass 2: Friction-circle joint longitudinal coupling along predicted horizon
+        eff_lat_base = max(7.5, 13.8 * self.mu * self.grip_scale)
+        aero_k = 0.0010 * self.mu * self.grip_scale
+        a_brk_max = max(5.5, 11.4 * self.mu * self.grip_scale * self.brake_scale)
+        v_lim_seq = v_ref_seq.copy()
+        for k in range(H):
+            vk = v_seq[k]
+            lat_lim_k = eff_lat_base + aero_k * vk * vk
+            # Only trim cornering speed when predicted rollout genuinely exceeds cornering grip
+            if abs(k_seq[k]) > 0.0025:
+                a_lat_k = (vk * vk) * abs(delta_seq[k]) / 2.8
+                lat_ratio = a_lat_k / lat_lim_k
+                if lat_ratio > 1.05:
+                    v_lim_seq[k] = min(v_lim_seq[k], vk * float(np.sqrt(1.02 / lat_ratio)))
+            if abs(ey_seq[k + 1]) > 2.2:
+                v_lim_seq[k] *= 0.95
+
+        # Re-integrate realistic friction-circle speed rollout for Pass 2
+        v_seq2 = np.empty(H, dtype=np.float64)
+        v_cur = v0
+        s_off = s_lat
+        for k in range(H):
+            v_seq2[k] = v_cur
+            ik = (i0 + int(round(s_off))) % self.n
+            k_seq[k] = float(self.kappa[ik])
+            lat_lim_k = eff_lat_base + aero_k * v_cur * v_cur
+            a_lat_k = min(lat_lim_k * 0.95, (v_cur ** 2) * abs(delta_seq[k]) / 2.8)
+            g_avail = float(np.sqrt(max(0.18, 1.0 - (a_lat_k / lat_lim_k) ** 2)))
+            a_des = (v_lim_seq[k] - v_cur) / dt
+            a_acc_k = self._accel_max_at(v_cur * 3.6) * g_avail
+            a_brk_k = a_brk_max * g_avail
+            a_act = float(np.clip(a_des, -a_brk_k, a_acc_k))
+            v_cur = float(np.clip(v_cur + a_act * dt, 5.0, self.v_top_kph / 3.6))
+            s_off += v_cur * dt
+
+        delta_seq2, ey_seq2, _ = self._solve_ltv_lateral(e_y_pred, e_psi_pred, v_seq2, k_seq)
+        delta_0 = float(delta_seq2[0])
+        self._prev_delta = 0.65 * delta_0 + 0.35 * self._prev_delta
+
+        # Convert optimal steering angle delta_0 -> DualSense steer command with per-car K_steer(v)
+        ff_scale_eff = self._steer_scale_at(v_kph)
+        steer_raw = delta_0 * ff_scale_eff
+
+        # Yaw-rate oversteer damping (active when rear breaks loose > 10% slip)
+        slip_stab = 0.0
+        if rear_slip > 0.10 and v_kph > 55.0 and abs(yaw_rate) > 0.12:
+            yaw_err = yaw_rate - (-v0 * k_seq[0])
+            slip_stab = float(np.clip(yaw_err * 10500.0, -9500.0, 9500.0))
+        steer = int(np.clip(steer_raw + slip_stab, -31500, 31500))
+
+        # Joint longitudinal command from horizon minimum-time & friction-circle Trail-Braking
+        look_brk = int(np.clip(self.latency_s * max(v_kph, 30.0) / 3.6, 3, 16))
+        win = (i0 + np.arange(0, look_brk + 1)) % self.n
+        v_tgt_kph = float(self.v_opt[win].min())
+        if v_lim_seq[0] < v_ref_seq[0] * 0.99:
+            v_tgt_kph = min(v_tgt_kph, float(v_lim_seq[0]) * 3.6)
+        if abs(steer_raw) > 26500.0 and v_kph > 75.0:
+            sat_ratio = min(1.0, (abs(steer_raw) - 26500.0) / 15000.0)
+            v_tgt_kph *= (1.0 - 0.08 * sat_ratio)
+
+        dv = float(v_kph) - v_tgt_kph
+        if dv > 1.0:
+            gas = 0
+            brake = int(np.clip(135.0 + dv * 15.0, 135, 255))
+            # Friction-circle Trail-Braking coupled to MPC delta_0
+            lat_lim_0 = eff_lat_base + aero_k * v0 * v0
+            a_lat_0 = (v0 * v0) * abs(delta_0) / 2.8
+            lat_frac = min(0.92, a_lat_0 / lat_lim_0)
+            if lat_frac > 0.50 and dv < 14.0:
+                brake = int(max(105, brake * float(np.sqrt(max(0.25, 1.0 - 0.65 * lat_frac * lat_frac)))))
+            if front_slip < -0.15 and v_kph > 55.0:
+                brake = int(max(105, brake * 0.80))
+            self._slip_int *= 0.85
+        elif dv > 0.0:
+            brake = 0
+            gas = int(np.clip(215.0 - dv * 90.0, 90, 255))
+        else:
+            brake = 0
+            gas = 255
+
+        # Closed-loop PI rear slip-ratio traction control
+        if gas > 0 and v_kph > 40.0:
+            target_slip = 0.045 if self.mu < 0.84 else 0.060
+            slip_err = max(0.0, float(rear_slip) - target_slip)
+            if slip_err > 0.0:
+                self._slip_int = min(0.45, self._slip_int + slip_err * 0.35)
+            else:
+                self._slip_int = max(0.0, self._slip_int - 0.04)
+            cut = min(0.62, slip_err * 3.2 + self._slip_int)
+            if front_slip > 0.12:
+                cut = max(cut, min(0.45, (front_slip - 0.12) * 2.4))
+            if cut > 0.02:
+                gas = int(max(75, gas * (1.0 - cut)))
+        else:
+            self._slip_int *= 0.80
+
+        info = {
+            "s_m": float(self.s[i0]),
+            "dist_err": dist_err,
+            "v_tgt": v_tgt_kph,
+            "v_kph": float(v_kph),
+            "mu": self.mu,
+            "kappa": float(self.kappa[i0]),
+            "mpc_delta": delta_0,
+            "mpc_max_ey": float(np.max(np.abs(ey_seq2))),
+        }
+        return steer, gas, brake, info

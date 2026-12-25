@@ -47,6 +47,7 @@ from pit_service import execute_pit_stop
 from strategy_model import apply_fuel_map_mfd, plan_race_stints, recommend_live_fm
 from tire_plan import aquaplane_cap_kph, wet_mu, wetness
 from traffic_model import TrafficMPC, load_default_detector
+from mpc_driver import MPCTrackDriver
 from udp_driver import UDPTrackDriver
 
 
@@ -222,6 +223,7 @@ def run_60hz_session(
     pit_tire_taps=1,
     tire_wear_pit_thresh=0.75,
     profile_path=None,
+    use_mpc=True,
     menu_mod=None,
     video_mod=None,
     tel_obj=None,
@@ -239,7 +241,7 @@ def run_60hz_session(
     stop_file.write_text("run")
 
     # Optional per-car auto-calibrated profile JSON
-    steer_v_knots, steer_s_knots, speed_caps, latency_s = None, None, None, 0.16
+    steer_v_knots, steer_s_knots, acc_v_knots, acc_a_knots, speed_caps, latency_s = None, None, None, None, None, 0.16
     if profile_path is not None and Path(profile_path).exists():
         import json
         prof = json.loads(Path(profile_path).read_text(encoding="utf-8"))
@@ -253,13 +255,18 @@ def run_60hz_session(
             steer_s_knots = prof["steer_s_knots"]
             if max(steer_v_knots) >= 290.0:
                 speed_caps = ()  # High-speed steering calibrated -> lift 245 km/h cap!
+        if "acc_v_knots" in prof and "acc_a_knots" in prof:
+            acc_v_knots = prof["acc_v_knots"]
+            acc_a_knots = prof["acc_a_knots"]
         print(
             f"LOADED_PROFILE: {profile_path} v_top={v_top:.1f} brake={brake_scale:.2f} "
-            f"grip={grip_scale:.2f} lat={latency_s:.3f}s",
+            f"grip={grip_scale:.2f} lat={latency_s:.3f}s ctrl={'LTV-MPC' if use_mpc else 'Stanley'}",
             flush=True,
         )
 
-    udp_drv = UDPTrackDriver.from_npz(
+    drv_cls = MPCTrackDriver if use_mpc else UDPTrackDriver
+    drv_extra = {"acc_v_knots": acc_v_knots, "acc_a_knots": acc_a_knots} if use_mpc else {}
+    udp_drv = drv_cls.from_npz(
         track_map,
         v_top_kph=v_top,
         mu=wet_mu(tire, 0.0) if auto_mu else 1.0,
@@ -270,6 +277,7 @@ def run_60hz_session(
         steer_s_knots=steer_s_knots,
         speed_caps=speed_caps,
         latency_s=latency_s,
+        **drv_extra,
     )
     pit_wps_path = Path(__file__).with_name("pit_waypoints.npy")
     pit_wps = np.load(pit_wps_path) if pit_wps_path.exists() else None
@@ -621,6 +629,7 @@ if __name__ == "__main__":
     p.add_argument("--pit-laps-left", type=int, default=3)
     p.add_argument("--pit-tire-taps", type=int, default=1)
     p.add_argument("--profile", type=Path, default=None)
+    p.add_argument("--stanley", action="store_true", help="Use legacy Stanley controller instead of default 60Hz LTV-MPC")
     a = p.parse_args()
     run_60hz_session(
         a.session, a.track_map, telemetry_ip=a.telemetry, seconds=a.seconds,
@@ -629,5 +638,5 @@ if __name__ == "__main__":
         one_lap=a.one_lap, rolling_start=a.rolling_start,
         auto_strategy=a.auto_strategy, fuel_per_lap=a.fuel_per_lap,
         total_laps=a.total_laps, pit_in=a.pit_in, pit_laps_left=a.pit_laps_left,
-        pit_tire_taps=a.pit_tire_taps, profile_path=a.profile,
+        pit_tire_taps=a.pit_tire_taps, profile_path=a.profile, use_mpc=not a.stanley,
     )
