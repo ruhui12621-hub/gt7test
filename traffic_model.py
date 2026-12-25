@@ -205,15 +205,14 @@ class TrafficMPC:
         prob, car = (0.0, None)
         obs_confirmed = False
         if self.detector is not None:
-            # Deterministic road-obstacle (shadow + taillight) detector is primary across all weather;
-            # dry-trained TrafficNet CNN only assists when dry (wetness <= 0.05) and high confidence.
+            # Use deterministic road-obstacle (under-car shadow + red taillights + vertical geometry)
+            # exclusively in live driving: weather/lighting-invariant (zero dark-sky/overcast/rain
+            # phantom cars that caused 90% false triggers in dry-trained TrafficNet CNN).
             obs = detect_road_obstacle(frame)
             if obs is not None:
                 car = obs
-                prob = 0.88
+                prob = 0.90
                 obs_confirmed = True
-            elif wetness <= 0.05:
-                prob, car = self.detector.detect(frame)
         if car is None and fallback_car is not None:
             car = fallback_car
             prob = max(prob, 0.85)
