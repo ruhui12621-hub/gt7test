@@ -31,11 +31,11 @@ def wet_mu(tire, w):
         return 0.84 if tire == "IM" else 0.72
     if tire == "IM":
         if w <= 0.18:
-            return 0.92
+            return 0.96
         if w <= 0.45:
-            return 0.92 - (w - 0.18) * 0.37  # 0.82 at w=0.45
+            return 0.96 - (w - 0.18) * 0.44  # 0.84 at w=0.45
         if w <= 0.70:
-            return 0.82 - (w - 0.45) * 0.56  # 0.68 at w=0.70
+            return 0.84 - (w - 0.45) * 0.64  # 0.68 at w=0.70
         return max(0.50, 0.68 - (w - 0.70) * 0.65)
     # RH dry slick loses grip sharply once standing water appears (>0.30).
     if w <= 0.18:

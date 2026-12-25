@@ -70,7 +70,7 @@ def corridor_clearance(frame, side):
     if patch.size == 0:
         return 0.0
     hi, lo = patch.max(axis=2), patch.min(axis=2)
-    return float(((hi - lo < 38) & (lo > 32) & (hi < 210)).mean())
+    return float(((hi - lo < 38) & (lo > 20) & (hi < 210)).mean())
 
 
 class TrafficDetector:
@@ -115,7 +115,7 @@ class TrafficMPC:
         self._streak = 0
         self._draft_t = 0.0
 
-    def step(self, t, frame, v_kph, kappa_cur, kappa_ahead=0.0, fallback_car=None):
+    def step(self, t, frame, v_kph, kappa_cur, kappa_ahead=0.0, fallback_car=None, wetness=0.0):
         """Compute (lat_bias_m, gas_cap, brake_min, mode) jointly for speed + safety.
 
         - Holds slipstream (lat_bias_m = 0, full gas) on straights when TTC > 0.85s.
@@ -143,7 +143,9 @@ class TrafficMPC:
 
         if car is not None and abs(car.x) < 190 and car.width >= min_w:
             self._streak += 1
-            if self._streak < 2 and self.evade_side == 0 and not (high_speed or car.width >= 120):
+            req_streak = 3 if wetness > 0.05 else 2
+            bypass_w = 165 if wetness > 0.05 else 120
+            if self._streak < req_streak and self.evade_side == 0 and not (high_speed or car.width >= bypass_w):
                 return self.evade_m, 255, 0, "confirm"
             if self.prev_w is not None and (t - self.last_seen_t) < 0.6:
                 inst_dw = (car.width - self.prev_w) / max(t - self.last_seen_t, 0.05)
@@ -208,8 +210,9 @@ class TrafficMPC:
                 if best_side != 0:
                     self.evade_side = best_side
                     self.mode = "pass_fast"
-                    # Track-bounded lateral offset: wider & faster pop-out on high-speed straights
-                    max_lat = (3.0 if high_speed else 2.4) if abs(kappa_cur) < 0.002 else 1.65
+                    # Track-bounded lateral offset: wider & faster pop-out on high-speed straights,
+                    # tighter in fast corners so evasion never pushes the car off-track
+                    max_lat = (3.0 if high_speed else 2.4) if abs(kappa_cur) < 0.002 else 1.45
                     mag = min(max_lat, float(np.interp(car.width, [70, 140, 210], [2.0, 2.5, max_lat])))
                     tgt = best_side * mag
                     ramp = 12.0 if high_speed else 8.5

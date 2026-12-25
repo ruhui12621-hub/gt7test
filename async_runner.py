@@ -137,7 +137,7 @@ class VisionWorker:
             lat_bias, gas_cap, brk_min, mode = (0.0, 255, 0, "clear")
             if self.traffic_mpc is not None:
                 lat_bias, gas_cap, brk_min, mode = self.traffic_mpc.step(
-                    t, im, v_kph, k_cur, kappa_ahead=k_ahd
+                    t, im, v_kph, k_cur, kappa_ahead=k_ahd, wetness=float(self._smooth_wet or 0.0)
                 )
 
             w_raw = wetness(im)
