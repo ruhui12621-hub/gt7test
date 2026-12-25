@@ -40,6 +40,7 @@ def load_session_telemetry(session_dir):
                     float(r["gas"]), float(r["brake"]), float(r["fuel_pct"]),
                     float(r.get("s_m", 0.0)), float(r.get("lat_err", 0.0)),
                     max(abs(float(r.get("front_slip", 0.0))), abs(float(r.get("rear_slip", 0.0)))),
+                    float(r.get("yaw_rate", 0.0)),
                 ))
         return np.array(rows, dtype=np.float64), car_id
 
@@ -56,7 +57,7 @@ def load_session_telemetry(session_dir):
         rows.append((
             float(p[0]), float(m_xz.group(1)), float(m_xz.group(2)),
             float(p[6]), float(p[3]), float(p[4]), float(p[5]),
-            float(m_f.group(1)) if m_f else 0.0, 0.0, 0.0, 0.0,
+            float(m_f.group(1)) if m_f else 0.0, 0.0, 0.0, 0.0, 0.0,
         ))
     return np.array(rows, dtype=np.float64), 0
 
@@ -151,15 +152,59 @@ def identify_vehicle(session_dir, out_json=None, track_len_m=13525.0):
     else:
         grip_scale = 0.96
 
+    # 6. Empirical full-throttle acceleration curve a_acc(v) for generalized offline digital twin
+    accs = []
+    for i in range(1, len(arr)):
+        dt_i = t[i] - t[i - 1]
+        if 0.01 <= dt_i <= 0.30 and gas[i - 1] >= 250 and gas[i] >= 250 and brk[i] == 0 and abs(steer[i]) < 9000:
+            a_i = (v_kph[i] - v_kph[i - 1]) / 3.6 / dt_i
+            if 0.05 < a_i < 14.0:
+                accs.append((0.5 * (v_kph[i - 1] + v_kph[i]), a_i))
+    acc_v_knots = [0.0, 75.0, 105.0, 135.0, 165.0, 195.0, 225.0, 255.0, 285.0, max(300.0, v_top)]
+    acc_a_knots = []
+    if len(accs) >= 20:
+        acc_arr = np.array(accs)
+        for kv in acc_v_knots:
+            if kv >= v_top - 1.0:
+                acc_a_knots.append(0.0)
+                continue
+            m = (acc_arr[:, 0] >= kv - 18.0) & (acc_arr[:, 0] < kv + 18.0)
+            if m.sum() >= 4:
+                val = float(np.percentile(acc_arr[m, 1], 75))
+            else:
+                val = acc_a_knots[-1] * 0.82 if acc_a_knots else 6.0
+            acc_a_knots.append(round(float(np.clip(val, 0.2, 11.0)), 2))
+    else:
+        acc_a_knots = [6.5, 6.2, 5.8, 5.2, 4.5, 3.6, 2.7, 1.8, 1.0, 0.0]
+
+    # 7. End-to-end actuation latency auto-calibration via steer(t) vs yaw_rate(t + lag)
+    latency_s = 0.16
+    yaw_rate = arr[:, 11] if arr.shape[1] > 11 else np.zeros(len(arr))
+    dt_med = float(np.median(np.diff(t))) if len(t) > 10 else 0.2
+    if dt_med < 0.05 and np.std(yaw_rate) > 0.05 and np.std(steer) > 1000:
+        best_corr, best_lag = -1.0, 0.16
+        s_norm = (steer - steer.mean()) / (steer.std() + 1e-6)
+        y_norm = (yaw_rate - yaw_rate.mean()) / (yaw_rate.std() + 1e-6)
+        for lag_steps in range(max(2, int(0.06 / dt_med)), min(len(arr) // 4, int(0.28 / dt_med)) + 1):
+            c = abs(float(np.mean(s_norm[:-lag_steps] * y_norm[lag_steps:])))
+            if c > best_corr:
+                best_corr = c
+                best_lag = lag_steps * dt_med
+        if best_corr > 0.25:
+            latency_s = round(float(np.clip(best_lag, 0.09, 0.26)), 3)
+
     profile = {
         "car_id": int(car_id),
         "v_top_kph": v_top,
         "brake_scale": brake_scale,
         "brake_decel_med_ms2": round(a_brk_med, 2),
         "grip_scale": grip_scale,
+        "latency_s": latency_s,
         "steer_global_mult": round(global_mult, 3),
         "steer_v_knots": knots_v,
         "steer_s_knots": knots_s,
+        "acc_v_knots": acc_v_knots,
+        "acc_a_knots": acc_a_knots,
         "fuel_per_lap_fm1": fpl,
         "samples": int(len(arr)),
         "distance_m": round(total_dist, 1),

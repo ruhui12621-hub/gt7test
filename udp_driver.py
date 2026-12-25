@@ -51,6 +51,7 @@ class UDPTrackDriver:
         steer_v_knots=None,
         steer_s_knots=None,
         speed_caps=None,
+        latency_s=0.16,
     ):
         self.s = np.asarray(s, dtype=np.float64)
         self.x = np.asarray(x, dtype=np.float64)
@@ -65,6 +66,7 @@ class UDPTrackDriver:
         self.steer_v_knots = None if steer_v_knots is None else np.asarray(steer_v_knots, dtype=np.float64)
         self.steer_s_knots = None if steer_s_knots is None else np.asarray(steer_s_knots, dtype=np.float64)
         self.speed_caps = self.SPEED_CAPS if speed_caps is None else tuple(speed_caps)
+        self.latency_s = float(np.clip(latency_s, 0.08, 0.30))
         self.mu = float(mu)
         self.idx = None
         self.v_opt = None
@@ -185,8 +187,9 @@ class UDPTrackDriver:
         h_cross = tfx * (-fz) + tfz * fx
         psi_err = float(np.arctan2(h_cross, h_dot))
 
-        # Lookahead curvature feedforward (~0.25s ahead)
-        i_ff = (i0 + int(np.clip(0.25 * max(v_kph, 30.0) / 3.6, 4, 22))) % self.n
+        # Lookahead curvature feedforward scaled by measured end-to-end latency
+        t_ff = max(0.20, self.latency_s + 0.09)
+        i_ff = (i0 + int(np.clip(t_ff * max(v_kph, 30.0) / 3.6, 4, 24))) % self.n
         k_ff = float(self.kappa[i_ff])
         # Wheelbase ~2.8m; positive kappa curves right in our verified (x,z) frame
         delta_ff = float(np.arctan(2.8 * k_ff))
@@ -210,8 +213,8 @@ class UDPTrackDriver:
             slip_stab = float(np.clip(yaw_err * 9500.0, -9000.0, 9000.0))
         steer = int(np.clip(steer_ff + steer_fb + slip_stab, -31500, 31500))
 
-        # 2. Predictive longitudinal tracking (exact 0.16s latency lookahead, no early braking)
-        look_brk = int(np.clip(0.16 * max(v_kph, 30.0) / 3.6, 3, 14))
+        # 2. Predictive longitudinal tracking (dynamic latency lookahead + friction-circle Trail-Braking)
+        look_brk = int(np.clip(self.latency_s * max(v_kph, 30.0) / 3.6, 3, 16))
         win = (i0 + np.arange(0, look_brk + 1)) % self.n
         v_tgt = float(self.v_opt[win].min())
 
@@ -219,9 +222,17 @@ class UDPTrackDriver:
         if dv > 1.2:
             gas = 0
             brake = int(np.clip(135.0 + dv * 15.0, 135, 255))
+            # Friction-circle Trail-Braking: when already turning in (high lateral demand),
+            # smoothly bleed brake pressure so front tires retain cornering authority
+            a_lat_req = (v_ms * v_ms) * abs(k_ff)
+            a_lat_lim = max(8.0, 13.8 * self.mu * self.grip_scale)
+            lat_frac = min(0.92, a_lat_req / a_lat_lim)
+            if lat_frac > 0.55 and dv < 14.0:
+                trail_mult = float(np.sqrt(max(0.25, 1.0 - 0.65 * (lat_frac ** 2))))
+                brake = int(max(105, brake * trail_mult))
             # Closed-loop ABS modulation: ease brake slightly if front wheels lock up (>16% slip)
             if front_slip < -0.16 and v_kph > 55.0:
-                brake = int(max(110, brake * 0.82))
+                brake = int(max(105, brake * 0.82))
         elif dv > 0.0:
             brake = 0
             gas = int(np.clip(215.0 - dv * 90.0, 90, 255))

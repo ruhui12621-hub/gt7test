@@ -64,6 +64,8 @@ class VisionWorker:
         self._last_im = None
         self._nav_state = {"v_kph": 100.0, "kappa_cur": 0.0, "kappa_ahead": 0.0}
         self._smooth_wet = None
+        self._smooth_wear = 0.0
+        self._smooth_front_wear = 0.0
         self._thread = None
         self._t0 = time.monotonic()
 
@@ -124,6 +126,8 @@ class VisionWorker:
                     w_raw if self._smooth_wet is None else 0.75 * self._smooth_wet + 0.25 * w_raw
                 )
             wear = detect_tire_wear(im)
+            self._smooth_wear = 0.82 * self._smooth_wear + 0.18 * float(wear["max"])
+            self._smooth_front_wear = 0.82 * self._smooth_front_wear + 0.18 * float(wear["front_max"])
             pit_mod = pit_autodrive_active(im)
             bcam = is_bumper_cam(im)
             mfd = detect_mfd_page(im)
@@ -134,8 +138,8 @@ class VisionWorker:
                 brake_min=int(brk_min),
                 mpc_mode=str(mode),
                 wetness=float(self._smooth_wet or 0.0),
-                tire_wear=float(wear["max"]),
-                front_wear=float(wear["front_max"]),
+                tire_wear=float(self._smooth_wear),
+                front_wear=float(self._smooth_front_wear),
                 pit_modal=bool(pit_mod),
                 bumper_cam=bool(bcam),
                 mfd_page=str(mfd),
@@ -200,7 +204,7 @@ def run_60hz_session(
     stop_file.write_text("run")
 
     # Optional per-car auto-calibrated profile JSON
-    steer_v_knots, steer_s_knots, speed_caps = None, None, None
+    steer_v_knots, steer_s_knots, speed_caps, latency_s = None, None, None, 0.16
     if profile_path is not None and Path(profile_path).exists():
         import json
         prof = json.loads(Path(profile_path).read_text(encoding="utf-8"))
@@ -208,12 +212,17 @@ def run_60hz_session(
         brake_scale = float(prof.get("brake_scale", brake_scale))
         grip_scale = float(prof.get("grip_scale", grip_scale))
         fuel_per_lap = float(prof.get("fuel_per_lap_fm1", fuel_per_lap))
+        latency_s = float(prof.get("latency_s", 0.16))
         if "steer_v_knots" in prof and "steer_s_knots" in prof:
             steer_v_knots = prof["steer_v_knots"]
             steer_s_knots = prof["steer_s_knots"]
             if max(steer_v_knots) >= 290.0:
                 speed_caps = ()  # High-speed steering calibrated -> lift 245 km/h cap!
-        print(f"LOADED_PROFILE: {profile_path} v_top={v_top:.1f} brake={brake_scale:.2f} grip={grip_scale:.2f}", flush=True)
+        print(
+            f"LOADED_PROFILE: {profile_path} v_top={v_top:.1f} brake={brake_scale:.2f} "
+            f"grip={grip_scale:.2f} lat={latency_s:.3f}s",
+            flush=True,
+        )
 
     udp_drv = UDPTrackDriver.from_npz(
         track_map,
@@ -225,6 +234,7 @@ def run_60hz_session(
         steer_v_knots=steer_v_knots,
         steer_s_knots=steer_s_knots,
         speed_caps=speed_caps,
+        latency_s=latency_s,
     )
     pit_wps_path = Path(__file__).with_name("pit_waypoints.npy")
     pit_wps = np.load(pit_wps_path) if pit_wps_path.exists() else None
@@ -259,6 +269,7 @@ def run_60hz_session(
     start_fuel_pct = None
     start_fuel_s = None
     last_fm_check_t = -10.0
+    wear_pit_streak = 0
     pit_state = {}
     ticks = 0
     t0 = time.monotonic()
@@ -364,8 +375,12 @@ def run_60hz_session(
                     else:
                         laps_after = max(0, total_laps - cur_lap)
 
-                    # Tire-wear pit trigger: pit if front/max wear >= threshold before grip cliff
-                    if vis.front_wear >= tire_wear_pit_thresh and not auto_pit_active and cur_lap < total_laps:
+                    # Tire-wear pit trigger: require sustained high front wear (>= 5 checks = 20s) on Lap >= 2
+                    if vis.front_wear >= tire_wear_pit_thresh and cur_lap >= 2:
+                        wear_pit_streak += 1
+                    else:
+                        wear_pit_streak = 0
+                    if wear_pit_streak >= 5 and not auto_pit_active and cur_lap < total_laps:
                         auto_pit_active = True
                         auto_pit_laps_left = max(1, total_laps - cur_lap)
                         print(f"AUTO_STRATEGY_TIRE_PIT lap={cur_lap} front_wear={vis.front_wear:.2f}", flush=True)

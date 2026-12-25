@@ -14,7 +14,8 @@ import numpy as np
 def detect_tire_wear(im):
     """Estimate 4-wheel tire wear [0.0=fresh .. 1.0=fully red/worn] from Bumper Cam HUD.
 
-    In 960x540 Bumper Cam, the 4 vertical tire wear bars sit inside x=180..255, y=455..525.
+    Measures contiguous red fill height from the BOTTOM of each tire bar's inner core
+    so outer tire-overheat glow or passing red curbs/braking zones cannot false-trigger.
     """
     if im is None or im.size == 0:
         return {"fl": 0.0, "fr": 0.0, "rl": 0.0, "rr": 0.0, "front_max": 0.0, "rear_max": 0.0, "max": 0.0}
@@ -22,22 +23,33 @@ def detect_tire_wear(im):
         im = cv2.resize(im, (960, 540), interpolation=cv2.INTER_AREA)
     roi = im[455:525, 180:255]
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    red = ((hsv[:, :, 0] < 14) | (hsv[:, :, 0] > 166)) & (hsv[:, :, 1] > 110) & (hsv[:, :, 2] > 70)
-    white = (hsv[:, :, 1] < 45) & (hsv[:, :, 2] > 95)
+    red = ((hsv[:, :, 0] < 13) | (hsv[:, :, 0] > 167)) & (hsv[:, :, 1] > 125) & (hsv[:, :, 2] > 80)
 
+    # Inner vertical core of each tire bar (height = 22 px, width = 6 px)
     boxes = {
-        "fl": (7, 31, 10, 24),
-        "fr": (7, 31, 51, 65),
-        "rl": (37, 61, 10, 24),
-        "rr": (37, 61, 51, 65),
+        "fl": (8, 30, 14, 20),
+        "fr": (8, 30, 55, 61),
+        "rl": (38, 60, 14, 20),
+        "rr": (38, 60, 55, 61),
     }
     out = {}
     for k, (y0, y1, x0, x1) in boxes.items():
-        r = float(red[y0:y1, x0:x1].sum())
-        w = float(white[y0:y1, x0:x1].sum())
-        denom = max(r + w, 1.0)
-        # Scale smoothly by both red fraction and minimum red area (full bar ~110px)
-        out[k] = round(float(np.clip(min(r / denom, r / 95.0), 0.0, 1.0)), 3)
+        patch = red[y0:y1, x0:x1]
+        h = patch.shape[0]
+        # Row is considered worn-red if >= 50% of inner core width is red
+        row_red = patch.mean(axis=1) >= 0.5
+        # Count contiguous red rows from bottom upward (allowing 1-px anti-alias gap)
+        filled = 0
+        gap = 0
+        for is_r in row_red[::-1]:
+            if is_r:
+                filled += 1 + gap
+                gap = 0
+            else:
+                gap += 1
+                if gap > 1:
+                    break
+        out[k] = round(float(np.clip(filled / max(h, 1), 0.0, 1.0)), 3)
     out["front_max"] = max(out["fl"], out["fr"])
     out["rear_max"] = max(out["rl"], out["rr"])
     out["max"] = max(out["front_max"], out["rear_max"])

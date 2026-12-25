@@ -80,6 +80,26 @@ class VehicleParams:
     latency_s: float = 0.18
     corridor_half_w_m: float = 3.8
     strict_curb_m: float = 1.25
+    steer_v_knots: tuple = ()
+    steer_s_knots: tuple = ()
+    acc_v_knots: tuple = ()
+    acc_a_knots: tuple = ()
+
+    @classmethod
+    def from_profile(cls, profile_path):
+        """Construct generalized VehicleParams from any vehicle_id.py JSON profile."""
+        import json
+        prof = json.loads(Path(profile_path).read_text(encoding="utf-8"))
+        return cls(
+            v_top_kph=float(prof.get("v_top_kph", 273.0)),
+            a_brk_base=11.4 * float(prof.get("brake_scale", 1.0)),
+            a_lat_base=13.8 * float(prof.get("grip_scale", 0.96)),
+            latency_s=float(prof.get("latency_s", 0.16)),
+            steer_v_knots=tuple(prof.get("steer_v_knots", ())),
+            steer_s_knots=tuple(prof.get("steer_s_knots", ())),
+            acc_v_knots=tuple(prof.get("acc_v_knots", ())),
+            acc_a_knots=tuple(prof.get("acc_a_knots", ())),
+        )
 
 
 def fit_longitudinal_params(run_dirs):
@@ -171,10 +191,13 @@ def simulate_lap(
         steer_act, gas_act, brk_act = cmd_q[0]
         cmd_q.append((steer_cmd, gas_cmd, brk_cmd))
 
-        # Steering angle & yaw-rate with GT7 nonlinear speed-sensitive steering + G-G saturation
-        eff_scale = (
-            gt7_steer_scale(v * 3.6) if params.use_gt7_steer_curve else params.steer_scale_const
-        )
+        # Steering angle & yaw-rate with per-car or default GT7 nonlinear steering + G-G saturation
+        if params.steer_v_knots and params.steer_s_knots:
+            eff_scale = float(np.interp(v * 3.6, params.steer_v_knots, params.steer_s_knots))
+        else:
+            eff_scale = (
+                gt7_steer_scale(v * 3.6) if params.use_gt7_steer_curve else params.steer_scale_const
+            )
         delta = float(steer_act) / eff_scale
         # Positive steer turns right in (x, z) where rx=-fz, rz=fx
         # For fx=sin(psi), fz=cos(psi), right vector is (-cos(psi), sin(psi)) -> d(psi)/dt < 0
@@ -192,11 +215,14 @@ def simulate_lap(
             a_brk = (params.a_brk_base + params.aero_brk_k * v * v) * (brk_act / 255.0) * long_avail
             a_long = -a_brk
         elif gas_act > 0:
-            a_acc = (
-                gt7_accel(v * 3.6, profile=params.accel_profile)
-                if params.use_gt7_accel_curve
-                else max(0.25, params.a_acc_0 * max(0.0, 1.0 - (v / v_top) ** 1.8))
-            )
+            if params.acc_v_knots and params.acc_a_knots:
+                a_acc = float(np.interp(v * 3.6, params.acc_v_knots, params.acc_a_knots))
+            else:
+                a_acc = (
+                    gt7_accel(v * 3.6, profile=params.accel_profile)
+                    if params.use_gt7_accel_curve
+                    else max(0.25, params.a_acc_0 * max(0.0, 1.0 - (v / v_top) ** 1.8))
+                )
             a_long = a_acc * (gas_act / 255.0) * long_avail
         else:
             a_long = -0.4 - 0.0004 * v * v
