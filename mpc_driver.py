@@ -233,21 +233,23 @@ class MPCTrackDriver(UDPTrackDriver):
         delta_seq, ey_seq, _ = self._solve_ltv_lateral(e_y_pred, e_psi_pred, v_seq, k_seq)
 
         # Pass 2: Friction-circle joint longitudinal coupling along predicted horizon
-        eff_lat_base = max(7.5, 13.8 * self.mu * self.grip_scale)
-        aero_k = 0.0010 * self.mu * self.grip_scale
-        a_brk_max = max(5.5, 11.4 * self.mu * self.grip_scale * self.brake_scale)
+        # Use local mu_map[i0] so MPC never fights v_opt's own ILC-calibrated corner grip!
+        local_mu = float(self.mu_map[i0]) if self.mu_map is not None else 1.0
+        eff_lat_base = max(7.5, 13.8 * self.mu * self.grip_scale * local_mu)
+        aero_k = 0.0010 * self.mu * self.grip_scale * local_mu
+        a_brk_max = max(5.5, 11.4 * self.mu * self.grip_scale * self.brake_scale * local_mu)
         v_lim_seq = v_ref_seq.copy()
         for k in range(H):
             vk = v_seq[k]
             lat_lim_k = eff_lat_base + aero_k * vk * vk
-            # Only trim cornering speed when predicted rollout genuinely exceeds cornering grip
+            # Only trim cornering speed when predicted rollout genuinely exceeds cornering grip (>1.20x)
             if abs(k_seq[k]) > 0.0025:
                 a_lat_k = (vk * vk) * abs(delta_seq[k]) / 2.8
                 lat_ratio = a_lat_k / lat_lim_k
-                if lat_ratio > 1.05:
-                    v_lim_seq[k] = min(v_lim_seq[k], vk * float(np.sqrt(1.02 / lat_ratio)))
-            if abs(ey_seq[k + 1]) > 2.2 or ey_seq[k + 1] > room_l or ey_seq[k + 1] < -room_r:
-                v_lim_seq[k] *= 0.94
+                if lat_ratio > 1.20:
+                    v_lim_seq[k] = min(v_lim_seq[k], vk * float(np.sqrt(1.12 / lat_ratio)))
+            if abs(ey_seq[k + 1]) > 2.6 or ey_seq[k + 1] > room_l + 0.3 or ey_seq[k + 1] < -(room_r + 0.3):
+                v_lim_seq[k] *= 0.96
 
         # Re-integrate realistic friction-circle speed rollout for Pass 2
         v_seq2 = np.empty(H, dtype=np.float64)
@@ -304,9 +306,6 @@ class MPCTrackDriver(UDPTrackDriver):
         is_braking_zone = ((v_now_opt - v_tgt_kph) >= 2.5) or ((v_now_opt - v_40m_opt) >= 12.0)
         if v_lim_seq[0] < v_ref_seq[0] * 0.99:
             v_tgt_kph = min(v_tgt_kph, float(v_lim_seq[0]) * 3.6)
-        if abs(steer_raw) > 27500.0 and v_kph > 75.0:
-            sat_ratio = min(1.0, (abs(steer_raw) - 27500.0) / 14000.0)
-            v_tgt_kph *= (1.0 - 0.06 * sat_ratio)
 
         dv = float(v_kph) - v_tgt_kph
         if dv <= 0.0:
