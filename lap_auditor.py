@@ -191,6 +191,7 @@ def apply_clean_sim2real_ilc(session_csv, track_npz, out_npz, bin_m=50.0, mu_min
     mu_map = np.convolve(pad, k, mode="valid")
     # Preserve Le Mans heavy-braking safety caps (prevents Chicane 2 / Mulsanne / Arnage / Ford overshoots)
     for s0, s1, cap in (
+        (3650, 4150, 0.94),   # Chicane 1 heavy braking
         (5650, 6080, 0.92),   # Chicane 2 heavy braking + evasion corridor
         (7500, 8050, 0.86),   # Mulsanne downhill heavy braking
         (9750, 10150, 0.88),  # Arnage

@@ -561,6 +561,8 @@ def run_60hz_session(
                         and (tgt_fm > current_fm or (t - last_fm_switch_t) >= 45.0)
                     )
                     if fm_change_ok and abs(udp_drv.kappa[idx]) < 0.0018 and pkt["speed_kph"] > 150.0:
+                        # Only switch FM mid-race when zero-blackout drive+button is supported!
+                        # Closing the driver mid-race causes 2.3s control blackouts (catastrophic off-tracks).
                         if drive_btn_ok and not btn_queue:
                             if vis.mfd_page != "fuel_map":
                                 btn_queue.extend([("left", 5), (None, 12)])
@@ -571,18 +573,6 @@ def run_60hz_session(
                                 current_fm = tgt_fm
                                 last_fm_switch_t = t
                                 print(f"AUTO_STRATEGY_FM_ZERO_BLACKOUT lap={cur_lap} fm={current_fm} fuel={pkt['fuel_pct']:.1f}%", flush=True)
-                        elif not drive_btn_ok:
-                            driver.close()
-                            ok_nav, _ = navigate_to_fuel_map(
-                                lambda: capture_obs_frame(video_mod), menu_mod.press, max_taps=8
-                            )
-                            if ok_nav:
-                                current_fm, on_fuel_page = apply_fuel_map_mfd(
-                                    menu_mod.press, current_fm, tgt_fm, on_fuel_page=True
-                                )
-                                last_fm_switch_t = t
-                                print(f"AUTO_STRATEGY_FM lap={cur_lap} fm={current_fm} fuel={pkt['fuel_pct']:.1f}%", flush=True)
-                            driver.__enter__()
 
                 # Pit lane handover
                 if auto_pit_active:
