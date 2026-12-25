@@ -1,14 +1,70 @@
-"""Visual HUD readers for GT7 Bumper Cam: 4-wheel tire wear + cross-car MFD page classifier.
+"""Visual HUD readers for GT7 Bumper Cam: 4-wheel tire wear, MFD page classifier, and 30-min countdown OCR.
 
 Replaces brittle blind 'left x N' MFD navigation (which fails across 6-page RWD vs
 7-page AWD torque-vectoring cars) with closed-loop page verification so we NEVER
 accidentally modify Brake Balance or Torque Distribution.
 """
 
+import math
 import time
+from pathlib import Path
 
 import cv2
 import numpy as np
+
+_CLOCK_TEMPLATES = None
+_CLOCK_SLOTS = ((474, 481), (481, 488), (491, 498), (498, 505))
+
+
+def _load_clock_templates():
+    global _CLOCK_TEMPLATES
+    if _CLOCK_TEMPLATES is None:
+        p = Path(__file__).with_name("clock_digits.npy")
+        if p.exists():
+            _CLOCK_TEMPLATES = np.load(p)
+    return _CLOCK_TEMPLATES
+
+
+def read_remaining_time_s(im, templates=None, min_score=0.58):
+    """Read GT7 top-center 30-min race countdown (MM'SS) in seconds, or None if unreadable."""
+    if im is None or im.size == 0:
+        return None
+    tpl = templates if templates is not None else _load_clock_templates()
+    if tpl is None:
+        return None
+    if im.shape[:2] != (540, 960):
+        im = cv2.resize(im, (960, 540), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    digits = []
+    for x0, x1 in _CLOCK_SLOTS:
+        patch = gray[93:102, x0:x1].copy()
+        patch -= patch.mean()
+        n = float(np.linalg.norm(patch))
+        if n < 15.0:
+            return None
+        patch /= n
+        scores = [float((patch * tpl[d]).sum()) for d in range(10)]
+        best = int(np.argmax(scores))
+        if scores[best] < min_score:
+            return None
+        digits.append(best)
+    mins = digits[0] * 10 + digits[1]
+    secs = digits[2] * 10 + digits[3]
+    if mins > 30 or secs >= 60:
+        return None
+    return float(mins * 60 + secs)
+
+
+def estimate_total_laps(cur_lap, s_m, rem_s, avg_lap_s=288.0, track_len_m=13525.0):
+    """Dynamically deduce total race laps (e.g. 6 in rain vs 7 in dry) from remaining 30-min clock."""
+    cur_lap = max(1, int(cur_lap))
+    avg_lap_s = max(210.0, float(avg_lap_s))
+    frac_rem = max(0.0, 1.0 - float(s_m) / max(float(track_len_m), 1.0))
+    rem_after_cur = float(rem_s) - frac_rem * avg_lap_s
+    if rem_after_cur <= 5.0:
+        return cur_lap
+    extra_laps = int(math.ceil(rem_after_cur / avg_lap_s))
+    return int(np.clip(cur_lap + extra_laps, cur_lap, 8))
 
 
 def detect_tire_wear(im):

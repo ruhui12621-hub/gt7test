@@ -1,7 +1,13 @@
 import unittest
 import numpy as np
 
-from mfd_nav import detect_mfd_page, detect_tire_wear, navigate_to_fuel_map
+from mfd_nav import (
+    detect_mfd_page,
+    detect_tire_wear,
+    estimate_total_laps,
+    navigate_to_fuel_map,
+    read_remaining_time_s,
+)
 
 
 def _blank():
@@ -67,6 +73,16 @@ class TestMfdNav(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(taps, 3)
         self.assertEqual(presses, ["left", "left", "left"])
+
+    def test_estimate_total_laps_dry_vs_rain(self):
+        # Lap 1 start, 30:00 left, dry 4'45 (285s) -> 7 laps
+        self.assertEqual(estimate_total_laps(1, 0.0, 1800.0, avg_lap_s=285.0), 7)
+        # Lap 4 start, 14:12 left (852s), wet 5'15 (315s) -> 6 laps (L4, L5, L6)
+        self.assertEqual(estimate_total_laps(4, 0.0, 852.0, avg_lap_s=315.0), 6)
+        # Lap 5 start, 08:59 left (539s), wet 5'15 (315s) -> 6 laps (L5, L6)
+        self.assertEqual(estimate_total_laps(5, 0.0, 539.0, avg_lap_s=315.0), 6)
+        # Lap 6 start, 03:30 left (210s) -> final lap = 6
+        self.assertEqual(estimate_total_laps(6, 0.0, 210.0, avg_lap_s=290.0), 6)
 
 
 if __name__ == "__main__":

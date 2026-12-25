@@ -12,18 +12,32 @@ controller:
 import argparse
 import csv
 import ctypes
+import inspect
 import sys
 import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+
+def _driver_supports_button(driver):
+    try:
+        return "button" in inspect.signature(driver.update).parameters
+    except Exception:
+        return False
+
 import cv2
 import numpy as np
 
 from camera_view import ensure_bumper_cam, is_bumper_cam
 from gt7_telemetry import GT7Telemetry
-from mfd_nav import detect_mfd_page, detect_tire_wear, navigate_to_fuel_map
+from mfd_nav import (
+    detect_mfd_page,
+    detect_tire_wear,
+    estimate_total_laps,
+    navigate_to_fuel_map,
+    read_remaining_time_s,
+)
 from pit_control import (
     compute_pit_speed_profile,
     pit_autodrive_active,
@@ -48,6 +62,7 @@ class VisionSnapshot:
     pit_modal: bool = False
     bumper_cam: bool = True
     mfd_page: str = "other"
+    rem_time_s: float = -1.0
     frame_seq: int = 0
     ts: float = 0.0
 
@@ -68,6 +83,7 @@ class VisionWorker:
         self._smooth_wet = None
         self._smooth_wear = 0.0
         self._smooth_front_wear = 0.0
+        self._rem_time_s = -1.0
         self._thread = None
         self._t0 = time.monotonic()
 
@@ -133,6 +149,9 @@ class VisionWorker:
             pit_mod = pit_autodrive_active(im)
             bcam = is_bumper_cam(im)
             mfd = detect_mfd_page(im)
+            rem_s = read_remaining_time_s(im)
+            if rem_s is not None:
+                self._rem_time_s = rem_s
 
             snap = VisionSnapshot(
                 lat_bias_m=float(lat_bias),
@@ -145,6 +164,7 @@ class VisionWorker:
                 pit_modal=bool(pit_mod),
                 bumper_cam=bool(bcam),
                 mfd_page=str(mfd),
+                rem_time_s=float(self._rem_time_s),
                 frame_seq=int(seq),
                 ts=float(t),
             )
@@ -196,7 +216,7 @@ def run_60hz_session(
     rolling_start=False,
     auto_strategy=True,
     fuel_per_lap=28.0,
-    total_laps=7,
+    total_laps=0,
     pit_in=False,
     pit_laps_left=3,
     pit_tire_taps=1,
@@ -273,7 +293,9 @@ def run_60hz_session(
         save_hz=1.0,
     )
 
-    race_plan = plan_race_stints(fuel_per_lap, total_laps=total_laps) if auto_strategy else None
+    auto_total_laps = (total_laps <= 0)
+    eff_total_laps = 7 if auto_total_laps else int(total_laps)
+    race_plan = plan_race_stints(fuel_per_lap, total_laps=eff_total_laps) if auto_strategy else None
     if race_plan is not None:
         print("AUTO_STRATEGY:", race_plan["summary"], flush=True)
 
@@ -300,6 +322,8 @@ def run_60hz_session(
     recover_until = 0.0
     pit_state = {}
     ticks = 0
+    # Zero-blackout in-drive button pulse queue: list of (button_or_None, remaining_ticks)
+    btn_queue = []
     t0 = time.monotonic()
     dt_target = 1.0 / 60.0
     next_tick = t0
@@ -334,16 +358,22 @@ def run_60hz_session(
                     time.sleep(0.012)
                     continue
 
-                # Auto Bumper Cam check once live vision frame arrives
+                # Auto Bumper Cam check once live vision frame arrives (zero-blackout when supported)
                 if not cam_checked and vis.frame_seq > 0 and t >= 1.5:
                     if not vis.bumper_cam:
-                        driver.close()
-                        ok_cam, n_sw, _ = ensure_bumper_cam(
-                            lambda: capture_obs_frame(video_mod), menu_mod.press, max_switches=4, settle_s=0.35
-                        )
-                        driver.__enter__()
-                        print(f"auto_camera_switch ok={ok_cam} switches={n_sw}", flush=True)
-                    cam_checked = True
+                        if _driver_supports_button(driver):
+                            if not btn_queue:
+                                btn_queue.extend([("r1", 5), (None, 18)])
+                        else:
+                            driver.close()
+                            ok_cam, n_sw, _ = ensure_bumper_cam(
+                                lambda: capture_obs_frame(video_mod), menu_mod.press, max_switches=4, settle_s=0.35
+                            )
+                            driver.__enter__()
+                            print(f"auto_camera_switch ok={ok_cam} switches={n_sw}", flush=True)
+                            cam_checked = True
+                    else:
+                        cam_checked = True
 
                 live_mu = wet_mu(tire, vis.wetness) if auto_mu else 1.0
                 s_u, g_u, b_u, u_info = udp_drv.step(
@@ -411,30 +441,42 @@ def run_60hz_session(
                         est_fpl = (start_fuel_pct - pkt["fuel_pct"]) / ((s_m - start_fuel_s) / 13525.0)
                         live_fpl = float(np.clip(0.65 * fuel_per_lap + 0.35 * est_fpl, 12.0, 48.0))
 
+                    # Dynamic total_laps from live 30-min countdown OCR (auto 6L rain vs 7L dry)
+                    if auto_total_laps and vis.rem_time_s >= 0.0:
+                        avg_lap = 310.0 if vis.wetness >= 0.25 else 285.0
+                        new_tot = estimate_total_laps(cur_lap, s_m, vis.rem_time_s, avg_lap_s=avg_lap)
+                        if new_tot != eff_total_laps:
+                            eff_total_laps = new_tot
+                            race_plan = plan_race_stints(live_fpl, total_laps=eff_total_laps)
+                            print(
+                                f"AUTO_TOTAL_LAPS={eff_total_laps} rem={vis.rem_time_s:.0f}s -> {race_plan['summary']}",
+                                flush=True,
+                            )
+
                     pit_lap = race_plan["pit_lap"]
                     if pit_lap is not None and cur_lap < pit_lap:
                         laps_after = pit_lap - cur_lap
                     elif pit_lap is not None and cur_lap == pit_lap:
                         laps_after = 0
                         auto_pit_active = True
-                        auto_pit_laps_left = max(1, total_laps - cur_lap)
+                        auto_pit_laps_left = max(1, eff_total_laps - cur_lap)
                     else:
-                        laps_after = max(0, total_laps - cur_lap)
+                        laps_after = max(0, eff_total_laps - cur_lap)
 
                     # Tire-wear pit trigger: require sustained high front wear (>= 5 checks = 20s) on Lap >= 2
                     if vis.front_wear >= tire_wear_pit_thresh and cur_lap >= 2:
                         wear_pit_streak += 1
                     else:
                         wear_pit_streak = 0
-                    if wear_pit_streak >= 5 and not auto_pit_active and cur_lap < total_laps:
+                    if wear_pit_streak >= 5 and not auto_pit_active and cur_lap < eff_total_laps:
                         auto_pit_active = True
-                        auto_pit_laps_left = max(1, total_laps - cur_lap)
+                        auto_pit_laps_left = max(1, eff_total_laps - cur_lap)
                         print(f"AUTO_STRATEGY_TIRE_PIT lap={cur_lap} front_wear={vis.front_wear:.2f}", flush=True)
 
                     tgt_fm, must_pit = recommend_live_fm(pkt["fuel_pct"], s_m, laps_after, live_fpl)
                     if must_pit and not auto_pit_active:
                         auto_pit_active = True
-                        auto_pit_laps_left = max(1, total_laps - cur_lap)
+                        auto_pit_laps_left = max(1, eff_total_laps - cur_lap)
                         print(f"AUTO_STRATEGY_EMERGENCY_PIT lap={cur_lap} fuel={pkt['fuel_pct']:.1f}%", flush=True)
 
                     # Hysteresis + 25s cooldown prevents FM1<->FM2 ping-ponging
@@ -444,17 +486,28 @@ def run_60hz_session(
                         and (tgt_fm > current_fm or (t - last_fm_switch_t) >= 45.0)
                     )
                     if fm_change_ok and abs(udp_drv.kappa[idx]) < 0.0018 and pkt["speed_kph"] > 150.0:
-                        driver.close()
-                        ok_nav, _ = navigate_to_fuel_map(
-                            lambda: capture_obs_frame(video_mod), menu_mod.press, max_taps=8
-                        )
-                        if ok_nav:
-                            current_fm, on_fuel_page = apply_fuel_map_mfd(
-                                menu_mod.press, current_fm, tgt_fm, on_fuel_page=True
+                        if _driver_supports_button(driver) and not btn_queue:
+                            if vis.mfd_page != "fuel_map":
+                                btn_queue.extend([("left", 5), (None, 12)])
+                            else:
+                                step_btn = "up" if tgt_fm > current_fm else "down"
+                                for _ in range(abs(tgt_fm - current_fm)):
+                                    btn_queue.extend([(step_btn, 5), (None, 10)])
+                                current_fm = tgt_fm
+                                last_fm_switch_t = t
+                                print(f"AUTO_STRATEGY_FM_ZERO_BLACKOUT lap={cur_lap} fm={current_fm} fuel={pkt['fuel_pct']:.1f}%", flush=True)
+                        elif not _driver_supports_button(driver):
+                            driver.close()
+                            ok_nav, _ = navigate_to_fuel_map(
+                                lambda: capture_obs_frame(video_mod), menu_mod.press, max_taps=8
                             )
-                            last_fm_switch_t = t
-                            print(f"AUTO_STRATEGY_FM lap={cur_lap} fm={current_fm} fuel={pkt['fuel_pct']:.1f}%", flush=True)
-                        driver.__enter__()
+                            if ok_nav:
+                                current_fm, on_fuel_page = apply_fuel_map_mfd(
+                                    menu_mod.press, current_fm, tgt_fm, on_fuel_page=True
+                                )
+                                last_fm_switch_t = t
+                                print(f"AUTO_STRATEGY_FM lap={cur_lap} fm={current_fm} fuel={pkt['fuel_pct']:.1f}%", flush=True)
+                            driver.__enter__()
 
                 # Pit lane handover
                 if auto_pit_active:
@@ -490,7 +543,18 @@ def run_60hz_session(
                         print(f"lap_complete {t:.3f} {s_m:.1f} tel_lap={pkt['lap']} ctrl_hz={ticks/max(t,0.1):.1f}", flush=True)
                         break
 
-                driver.update(*cmd, lease_ms=150)
+                cur_btn = None
+                if btn_queue:
+                    b_name, b_rem = btn_queue[0]
+                    cur_btn = b_name
+                    if b_rem <= 1:
+                        btn_queue.pop(0)
+                    else:
+                        btn_queue[0] = (b_name, b_rem - 1)
+                if cur_btn is not None and _driver_supports_button(driver):
+                    driver.update(*cmd, lease_ms=150, button=cur_btn)
+                else:
+                    driver.update(*cmd, lease_ms=150)
                 ticks += 1
                 writer.writerow([
                     f"{t:.4f}", f"{s_m:.2f}", f"{pkt['x']:.3f}", f"{pkt['z']:.3f}",
@@ -552,7 +616,7 @@ if __name__ == "__main__":
     p.add_argument("--rolling-start", action="store_true")
     p.add_argument("--auto-strategy", action="store_true")
     p.add_argument("--fuel-per-lap", type=float, default=28.0)
-    p.add_argument("--total-laps", type=int, default=7)
+    p.add_argument("--total-laps", type=int, default=0, help="0 = auto-deduce from 30-min countdown HUD")
     p.add_argument("--pit-in", action="store_true")
     p.add_argument("--pit-laps-left", type=int, default=3)
     p.add_argument("--pit-tire-taps", type=int, default=1)
