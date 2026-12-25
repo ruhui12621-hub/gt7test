@@ -133,24 +133,35 @@ def recommend_live_fm(
     return 6, True
 
 
-def apply_fuel_map_mfd(press_fn, current_fm, target_fm, on_fuel_page=False, sleep_fn=time.sleep):
+def apply_fuel_map_mfd(
+    press_fn,
+    current_fm,
+    target_fm,
+    on_fuel_page=False,
+    mfd_left_taps=1,
+    sleep_fn=time.sleep,
+):
     """Adjust GT7 MFD Fuel Map from current_fm to target_fm.
 
-    In GT7, from MFD page 1, pressing 'left' once opens page 6 (Fuel Map);
-    'up' moves FM1 -> FM6 (leaner), 'down' moves FM6 -> FM1 (richer).
+    In GT7, from MFD page 1:
+      - RWD cars (6 MFD pages): 'left' x 1 opens Fuel Map (page 6).
+      - AWD cars with torque-vectoring center diff (7 MFD pages, e.g. R34):
+        'left' x 1 opens Torque Distribution (page 7), 'left' x 2 opens Fuel Map (page 6).
+    On the Fuel Map page, 'up' moves FM1 -> FM6 (leaner), 'down' moves FM6 -> FM1 (richer).
     """
     current_fm = int(np.clip(current_fm, 1, 6))
     target_fm = int(np.clip(target_fm, 1, 6))
     if target_fm == current_fm:
         return current_fm, on_fuel_page
     if not on_fuel_page:
-        press_fn("left")
-        sleep_fn(0.20)
+        for _ in range(max(1, int(mfd_left_taps))):
+            press_fn("left")
+            sleep_fn(0.15)
         on_fuel_page = True
     btn = "up" if target_fm > current_fm else "down"
     for _ in range(abs(target_fm - current_fm)):
         press_fn(btn)
-        sleep_fn(0.18)
+        sleep_fn(0.14)
     return target_fm, on_fuel_page
 
 

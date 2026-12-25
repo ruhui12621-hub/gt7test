@@ -68,7 +68,8 @@ def run(args):
     tel = GT7Telemetry(args.telemetry, timeout=0.002) if args.telemetry else None
     pkt = tel.poll() if tel else None
     start_lap = pkt["lap"] if pkt else None
-    start_fuel_pct = pkt["fuel_pct"] if pkt else 100.0
+    start_fuel_pct = None
+    start_fuel_s = None
     race_plan = (
         plan_race_stints(args.fuel_per_lap, total_laps=args.total_laps)
         if args.auto_strategy
@@ -76,8 +77,8 @@ def run(args):
     )
     if race_plan is not None:
         print("AUTO_STRATEGY:", race_plan["summary"], flush=True)
-    current_fm = 1
-    on_fuel_page = False
+    current_fm = int(args.start_fm)
+    on_fuel_page = bool(args.on_fuel_page)
     auto_pit_active = bool(args.pit_in)
     auto_pit_laps_left = int(args.pit_laps_left)
     live_fpl = float(args.fuel_per_lap)
@@ -262,8 +263,18 @@ def run(args):
                         ):
                             last_fm_check_t = t
                             cur_lap = max(1, int(pkt["lap"]))
-                            if policy.pos > 3500 and start_fuel_pct > pkt["fuel_pct"] + 2.0:
-                                est_fpl = (start_fuel_pct - pkt["fuel_pct"]) / (policy.pos / 13525.0)
+                            if start_fuel_pct is None and pkt["fuel_pct"] > 0:
+                                start_fuel_pct = float(pkt["fuel_pct"])
+                                start_fuel_s = float(policy.pos)
+                            elif (
+                                start_fuel_pct is not None
+                                and start_fuel_s is not None
+                                and (policy.pos - start_fuel_s) >= 3500
+                                and start_fuel_pct > pkt["fuel_pct"] + 2.0
+                            ):
+                                est_fpl = (start_fuel_pct - pkt["fuel_pct"]) / (
+                                    (policy.pos - start_fuel_s) / 13525.0
+                                )
                                 live_fpl = float(np.clip(0.6 * live_fpl + 0.4 * est_fpl, 12.0, 50.0))
                             pit_lap = race_plan["pit_lap"]
                             if pit_lap is not None and cur_lap < pit_lap:
@@ -292,7 +303,11 @@ def run(args):
                             if tgt_fm != current_fm and is_straight:
                                 driver.close()
                                 current_fm, on_fuel_page = apply_fuel_map_mfd(
-                                    menu.press, current_fm, tgt_fm, on_fuel_page=on_fuel_page
+                                    menu.press,
+                                    current_fm,
+                                    tgt_fm,
+                                    on_fuel_page=on_fuel_page,
+                                    mfd_left_taps=args.mfd_fuel_taps,
                                 )
                                 driver.__enter__()
                                 lastframe = time.monotonic() - start
@@ -630,6 +645,23 @@ if __name__ == "__main__":
         type=int,
         default=7,
         help="Expected total race laps for --auto-strategy (default: 7 for WTC 700 30-min)",
+    )
+    parser.add_argument(
+        "--start-fm",
+        type=int,
+        default=1,
+        help="Initial GT7 Fuel Map (1..6) at script start (default: 1)",
+    )
+    parser.add_argument(
+        "--on-fuel-page",
+        action="store_true",
+        help="Set if GT7 MFD is already on the Fuel Map page (skips initial 'left' press)",
+    )
+    parser.add_argument(
+        "--mfd-fuel-taps",
+        type=int,
+        default=1,
+        help="Number of 'left' taps from MFD page 1 to reach Fuel Map (1 for RWD 6-page, 2 for AWD torque-diff 7-page like R34)",
     )
     parser.add_argument(
         "--v-top",
