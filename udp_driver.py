@@ -71,6 +71,7 @@ class UDPTrackDriver:
         self.idx = None
         self.v_opt = None
         self.lap_time_est = 0.0
+        self._slip_int = 0.0
         self.set_mu(self.mu)
 
     def _steer_scale_at(self, v_kph):
@@ -202,21 +203,26 @@ class UDPTrackDriver:
         ff_scale_eff = self._steer_scale_at(v_kph)
         base_ff = gt7_steer_scale(v_kph)
         fb_scale = 54000.0 * (base_ff / 310275.0) ** 0.55
-        steer_ff = delta_ff * ff_scale_eff
+        # Reserve >= 7,500 units of steering headroom for closed-loop feedback & oversteer countersteer
+        steer_ff_raw = delta_ff * ff_scale_eff
+        steer_ff = float(np.clip(steer_ff_raw, -24000.0, 24000.0))
         steer_fb = (1.10 * psi_err + delta_ct) * fb_scale
 
-        # Yaw-rate oversteer damping: if rear is breaking loose (rear_slip > 0.12), damp yaw rate
+        # Yaw-rate oversteer damping: if rear is breaking loose (rear_slip > 0.10), damp yaw rate
         slip_stab = 0.0
-        if rear_slip > 0.12 and v_kph > 60.0 and abs(yaw_rate) > 0.15:
-            # Expected steady-state yaw rate is v_ms * kappa; excess yaw triggers counter-damping
+        if rear_slip > 0.10 and v_kph > 55.0 and abs(yaw_rate) > 0.12:
             yaw_err = yaw_rate - (-v_ms * k_ff)
-            slip_stab = float(np.clip(yaw_err * 9500.0, -9000.0, 9000.0))
+            slip_stab = float(np.clip(yaw_err * 10500.0, -9500.0, 9500.0))
         steer = int(np.clip(steer_ff + steer_fb + slip_stab, -31500, 31500))
 
         # 2. Predictive longitudinal tracking (dynamic latency lookahead + friction-circle Trail-Braking)
         look_brk = int(np.clip(self.latency_s * max(v_kph, 30.0) / 3.6, 3, 16))
         win = (i0 + np.arange(0, look_brk + 1)) % self.n
         v_tgt = float(self.v_opt[win].min())
+        # Steering-saturation entry speed coupling: trim target speed if feedforward alone saturates
+        if abs(steer_ff_raw) > 25000.0 and v_kph > 75.0:
+            sat_ratio = min(1.0, (abs(steer_ff_raw) - 25000.0) / 15000.0)
+            v_tgt *= (1.0 - 0.12 * sat_ratio)
 
         dv = v_kph - v_tgt
         if dv > 1.2:
@@ -230,9 +236,10 @@ class UDPTrackDriver:
             if lat_frac > 0.55 and dv < 14.0:
                 trail_mult = float(np.sqrt(max(0.25, 1.0 - 0.65 * (lat_frac ** 2))))
                 brake = int(max(105, brake * trail_mult))
-            # Closed-loop ABS modulation: ease brake slightly if front wheels lock up (>16% slip)
-            if front_slip < -0.16 and v_kph > 55.0:
-                brake = int(max(105, brake * 0.82))
+            # Closed-loop ABS modulation: ease brake slightly if front wheels lock up (>15% slip)
+            if front_slip < -0.15 and v_kph > 55.0:
+                brake = int(max(105, brake * 0.80))
+            self._slip_int *= 0.85
         elif dv > 0.0:
             brake = 0
             gas = int(np.clip(215.0 - dv * 90.0, 90, 255))
@@ -240,14 +247,21 @@ class UDPTrackDriver:
             brake = 0
             gas = 255
 
-        # Closed-loop traction control: modulate throttle on wheelspin (>11% rear or >14% front slip)
-        if gas > 0 and v_kph > 45.0:
-            if rear_slip > 0.11:
-                cut = min(0.55, (rear_slip - 0.11) * 2.5)
-                gas = int(max(85, gas * (1.0 - cut)))
-            elif front_slip > 0.14:
-                cut = min(0.40, (front_slip - 0.14) * 2.0)
-                gas = int(max(110, gas * (1.0 - cut)))
+        # Closed-loop PI slip-ratio traction control targeting optimal rear_slip ~ 0.055
+        if gas > 0 and v_kph > 40.0:
+            target_slip = 0.045 if self.mu < 0.84 else 0.060
+            slip_err = max(0.0, float(rear_slip) - target_slip)
+            if slip_err > 0.0:
+                self._slip_int = min(0.45, self._slip_int + slip_err * 0.35)
+            else:
+                self._slip_int = max(0.0, self._slip_int - 0.04)
+            cut = min(0.62, slip_err * 3.2 + self._slip_int)
+            if front_slip > 0.12:
+                cut = max(cut, min(0.45, (front_slip - 0.12) * 2.4))
+            if cut > 0.02:
+                gas = int(max(75, gas * (1.0 - cut)))
+        else:
+            self._slip_int *= 0.80
 
         # 3. Low/mid-speed (and wet-track) traction-circle throttle cap under heavy steering lock
         lock_thr = 19000 if self.mu < 0.84 else 26000

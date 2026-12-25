@@ -11,6 +11,8 @@ controller:
 
 import argparse
 import csv
+import ctypes
+import sys
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -240,6 +242,16 @@ def run_60hz_session(
     pit_wps = np.load(pit_wps_path) if pit_wps_path.exists() else None
 
     tel = tel_obj if tel_obj is not None else GT7Telemetry(telemetry_ip, timeout=0.002)
+    if tel_obj is None and hasattr(tel, "set_nonblocking"):
+        tel.set_nonblocking()
+    # Enable 1 ms Windows multimedia timer resolution for jitter-free 60.0 Hz PLL
+    _winmm = None
+    if sys.platform == "win32":
+        try:
+            _winmm = ctypes.windll.winmm
+            _winmm.timeBeginPeriod(1)
+        except Exception:
+            _winmm = None
     traffic_mpc = TrafficMPC(load_default_detector())
     vis_worker = VisionWorker(
         lambda: capture_obs_frame(video_mod),
@@ -270,9 +282,13 @@ def run_60hz_session(
     start_fuel_s = None
     last_fm_check_t = -10.0
     wear_pit_streak = 0
+    stuck_since = None
+    recover_until = 0.0
     pit_state = {}
     ticks = 0
     t0 = time.monotonic()
+    dt_target = 1.0 / 60.0
+    next_tick = t0
 
     try:
         with csv_path.open("w", newline="", buffering=1) as cf, menu_mod.Driver() as driver:
@@ -290,9 +306,11 @@ def run_60hz_session(
                 pkt = tel.poll()
                 if pkt is None or not pkt["on_track"]:
                     time.sleep(0.004)
+                    next_tick = time.monotonic()
                     continue
                 if pkt["paused"]:
                     time.sleep(0.01)
+                    next_tick = time.monotonic()
                     continue
 
                 vis = vis_worker.snapshot()
@@ -343,6 +361,20 @@ def run_60hz_session(
                 cmd = (s_u, g_u, b_u)
                 s_m = u_info["s_m"]
                 idx = udp_drv.idx or 0
+                # Auto wall-stuck recovery: if pinned against barrier (v<22, err>4.5m for >=1.5s),
+                # pulse brake/reverse + countersteer for 0.85s to unstick cleanly
+                if not auto_pit_active and t > 5.0:
+                    if pkt["speed_kph"] < 22.0 and u_info["dist_err"] > 4.5:
+                        if stuck_since is None:
+                            stuck_since = t
+                        elif t - stuck_since >= 1.5 and t >= recover_until:
+                            recover_until = t + 0.85
+                            stuck_since = None
+                            print(f"AUTO_WALL_RECOVERY t={t:.2f} s={s_m:.0f} err={u_info['dist_err']:.1f}m", flush=True)
+                    else:
+                        stuck_since = None
+                    if t < recover_until:
+                        cmd = (-int(np.sign(s_u) * 26000) if s_u != 0 else 26000, 0, 255)
                 vis_worker.update_nav(
                     pkt["speed_kph"],
                     float(udp_drv.kappa[idx]),
@@ -447,8 +479,22 @@ def run_60hz_session(
                     f"{live_mu:.3f}", f"{pkt['fuel_pct']:.2f}", f"{vis.tire_wear:.3f}",
                     f"{vis.wetness:.3f}", vis.mpc_mode, pkt["lap"], pkt["car_id"],
                 ])
-                time.sleep(0.012)  # Target ~60 Hz control cadence
+                # Phase-locked 60.0 Hz cadence (1 ms OS timer + short spin-wait)
+                next_tick += dt_target
+                now = time.monotonic()
+                rem = next_tick - now
+                if rem > 0.002:
+                    time.sleep(rem - 0.001)
+                while time.monotonic() < next_tick:
+                    pass
+                if rem < -0.05:
+                    next_tick = time.monotonic()
     finally:
+        if _winmm is not None:
+            try:
+                _winmm.timeEndPeriod(1)
+            except Exception:
+                pass
         vis_worker.stop()
         if tel_obj is None:
             tel.close()

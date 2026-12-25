@@ -203,6 +203,9 @@ def simulate_lap(
         # For fx=sin(psi), fz=cos(psi), right vector is (-cos(psi), sin(psi)) -> d(psi)/dt < 0
         yaw_des = -(v / params.wheelbase_m) * float(np.tan(np.clip(delta, -0.55, 0.55)))
         a_lat_max = params.a_lat_base + params.aero_lat_k * v * v
+        # Steering saturation understeer realism: pinning full lock reduces effective front grip
+        if abs(steer_act) >= 30500:
+            a_lat_max *= 0.90
         max_yaw = a_lat_max / max(v, 2.0)
         understeer = abs(yaw_des) > max_yaw
         yaw_rate = float(np.clip(yaw_des, -max_yaw, max_yaw))

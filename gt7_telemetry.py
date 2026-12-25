@@ -183,12 +183,16 @@ class GT7Telemetry:
         while True:
             try:
                 data, _ = self.sock.recvfrom(4096)
-            except socket.timeout:
+            except (socket.timeout, BlockingIOError):
                 break
             plain = decrypt_packet(data)
             if plain is not None:
                 self.latest = parse_packet(plain)
         return self.latest
+
+    def set_nonblocking(self):
+        """Switch UDP socket to zero-wait non-blocking mode for true 60.0 Hz control loops."""
+        self.sock.setblocking(False)
 
     def close(self):
         self.sock.close()
