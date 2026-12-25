@@ -153,6 +153,7 @@ def run(args):
                             im = im_new
                             previous = im
                         lastframe = time.monotonic() - start
+                        policy.last = policy.seen = lastframe
                         print(f"auto_camera_switch ok={ok_cam} switches={n_sw}", flush=True)
                     elif not cam_checked and started and is_bumper_cam(im):
                         cam_checked = True
@@ -269,13 +270,15 @@ def run(args):
                             elif (
                                 start_fuel_pct is not None
                                 and start_fuel_s is not None
-                                and (policy.pos - start_fuel_s) >= 3500
-                                and start_fuel_pct > pkt["fuel_pct"] + 2.0
+                                and (policy.pos - start_fuel_s) >= 7000
+                                and start_fuel_pct > pkt["fuel_pct"] + 4.0
                             ):
                                 est_fpl = (start_fuel_pct - pkt["fuel_pct"]) / (
                                     (policy.pos - start_fuel_s) / 13525.0
                                 )
-                                live_fpl = float(np.clip(0.6 * live_fpl + 0.4 * est_fpl, 12.0, 50.0))
+                                live_fpl = float(
+                                    np.clip(0.65 * args.fuel_per_lap + 0.35 * est_fpl, 12.0, 48.0)
+                                )
                             pit_lap = race_plan["pit_lap"]
                             if pit_lap is not None and cur_lap < pit_lap:
                                 laps_after = pit_lap - cur_lap
@@ -311,6 +314,7 @@ def run(args):
                                 )
                                 driver.__enter__()
                                 lastframe = time.monotonic() - start
+                                policy.last = policy.seen = lastframe
                                 print(
                                     f"AUTO_STRATEGY_FM lap={cur_lap} fm={current_fm} fuel={pkt['fuel_pct']:.1f}%",
                                     flush=True,
