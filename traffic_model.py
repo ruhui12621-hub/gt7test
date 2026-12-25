@@ -204,12 +204,20 @@ class TrafficMPC:
 
         prob, car = (0.0, None)
         if self.detector is not None:
-            prob, car = self.detector.detect(frame)
-            if car is None:
+            # In rain/storm (wetness > 0.10), dry-trained TrafficNet hallucinates on dark spray/barriers,
+            # while real GT7 cars have bright rain-lights/taillights cleanly caught by detect_road_obstacle.
+            if wetness > 0.10:
                 obs = detect_road_obstacle(frame)
                 if obs is not None:
                     car = obs
-                    prob = max(prob, 0.86)
+                    prob = 0.88
+            else:
+                prob, car = self.detector.detect(frame)
+                if car is None:
+                    obs = detect_road_obstacle(frame)
+                    if obs is not None:
+                        car = obs
+                        prob = max(prob, 0.86)
         if car is None and fallback_car is not None:
             car = fallback_car
             prob = max(prob, 0.85)
