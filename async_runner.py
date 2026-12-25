@@ -339,6 +339,7 @@ def run_60hz_session(
     ticks = 0
     # Zero-blackout in-drive button pulse queue: list of (button_or_None, remaining_ticks)
     btn_queue = []
+    drive_btn_ok = None
     t0 = time.monotonic()
     dt_target = 1.0 / 60.0
     next_tick = t0
@@ -352,6 +353,8 @@ def run_60hz_session(
                 "mu", "fuel_pct", "tire_wear", "wetness", "mpc_mode", "lap", "car_id",
             ])
             while True:
+                if drive_btn_ok is None:
+                    drive_btn_ok = _driver_supports_button(driver)
                 t = time.monotonic() - t0
                 if t > seconds or stop_file.read_text().strip() == "stop":
                     break
@@ -376,7 +379,7 @@ def run_60hz_session(
                 # Auto Bumper Cam check once live vision frame arrives (zero-blackout when supported)
                 if not cam_checked and vis.frame_seq > 0 and t >= 1.5:
                     if not vis.bumper_cam:
-                        if _driver_supports_button(driver):
+                        if drive_btn_ok:
                             if not btn_queue:
                                 btn_queue.extend([("r1", 5), (None, 18)])
                         else:
@@ -501,7 +504,7 @@ def run_60hz_session(
                         and (tgt_fm > current_fm or (t - last_fm_switch_t) >= 45.0)
                     )
                     if fm_change_ok and abs(udp_drv.kappa[idx]) < 0.0018 and pkt["speed_kph"] > 150.0:
-                        if _driver_supports_button(driver) and not btn_queue:
+                        if drive_btn_ok and not btn_queue:
                             if vis.mfd_page != "fuel_map":
                                 btn_queue.extend([("left", 5), (None, 12)])
                             else:
@@ -511,7 +514,7 @@ def run_60hz_session(
                                 current_fm = tgt_fm
                                 last_fm_switch_t = t
                                 print(f"AUTO_STRATEGY_FM_ZERO_BLACKOUT lap={cur_lap} fm={current_fm} fuel={pkt['fuel_pct']:.1f}%", flush=True)
-                        elif not _driver_supports_button(driver):
+                        elif not drive_btn_ok:
                             driver.close()
                             ok_nav, _ = navigate_to_fuel_map(
                                 lambda: capture_obs_frame(video_mod), menu_mod.press, max_taps=8
@@ -566,8 +569,17 @@ def run_60hz_session(
                         btn_queue.pop(0)
                     else:
                         btn_queue[0] = (b_name, b_rem - 1)
-                if cur_btn is not None and _driver_supports_button(driver):
-                    driver.update(*cmd, lease_ms=150, button=cur_btn)
+                if cur_btn is not None and drive_btn_ok:
+                    try:
+                        driver.update(*cmd, lease_ms=150, button=cur_btn)
+                    except OSError as exc:
+                        if "INVALID" in str(exc):
+                            drive_btn_ok = False
+                            btn_queue.clear()
+                            driver.__enter__()
+                            driver.update(*cmd, lease_ms=150)
+                        else:
+                            raise
                 else:
                     driver.update(*cmd, lease_ms=150)
                 ticks += 1
