@@ -1,8 +1,157 @@
 """Race strategy and P1 win-probability model for Le Mans 30-minute WTC 700."""
 
 import math
+import time
 from dataclasses import dataclass
 import numpy as np
+
+# Empirical GT7 Fuel Map (FM1..FM6): (fuel_burn_multiplier, dry_lap_time_penalty_s)
+FUEL_MAP_TABLE = {
+    1: (1.00, 0.0),
+    2: (0.92, 2.2),
+    3: (0.85, 4.6),
+    4: (0.78, 7.2),
+    5: (0.71, 10.2),
+    6: (0.63, 13.8),
+}
+
+
+def fastest_fm_for_stint(laps, fuel_per_lap_fm1, tank_pct=100.0, reserve_pct=5.0):
+    """Return lowest (fastest) FM in 1..6 that finishes `laps` with >= reserve_pct, or None."""
+    for fm in range(1, 7):
+        mult, _ = FUEL_MAP_TABLE[fm]
+        need = laps * fuel_per_lap_fm1 * mult + reserve_pct
+        if need <= tank_pct + 1e-6:
+            return fm, need
+    return None, float("inf")
+
+
+def plan_race_stints(
+    fuel_per_lap_fm1,
+    total_laps=7,
+    lap_time_fm1_s=285.0,
+    pit_loss_s=45.0,
+    refuel_s_per_pct=0.18,
+    reserve_pct=5.0,
+    tank_pct=100.0,
+):
+    """Plan upfront optimal pit lap (e.g. Lap 3 vs Lap 4) and Fuel Map per stint from Lap 1.
+
+    Evaluates 0-stop, all 1-stop splits (s1 + s2 = total_laps), and 2-stop fallbacks.
+    Tie-breaks near-equal total times (< 2.0 s) in favor of FM1 in Stint 1 so the car
+    runs full power through opening traffic and stays flexible if rain shortens the race.
+    """
+    candidates = []
+
+    def _eval_split(split):
+        stints = []
+        total_time = 0.0
+        for idx, n_laps in enumerate(split):
+            fm, need = fastest_fm_for_stint(
+                n_laps, fuel_per_lap_fm1, tank_pct=tank_pct, reserve_pct=reserve_pct
+            )
+            if fm is None:
+                return None
+            mult, pen = FUEL_MAP_TABLE[fm]
+            stint_burn = n_laps * fuel_per_lap_fm1 * mult
+            total_time += n_laps * (lap_time_fm1_s + pen)
+            refuel_to = min(tank_pct, need) if idx > 0 else tank_pct
+            if idx > 0:
+                prev_rem = max(0.0, stints[-1]["end_fuel_pct"])
+                refuel_delta = max(0.0, refuel_to - prev_rem)
+                total_time += pit_loss_s + refuel_delta * refuel_s_per_pct
+            start_fuel = tank_pct if idx == 0 else refuel_to
+            stints.append(
+                {
+                    "laps": n_laps,
+                    "fm": fm,
+                    "fuel_per_lap_pct": round(fuel_per_lap_fm1 * mult, 2),
+                    "refuel_to_pct": round(refuel_to, 1),
+                    "end_fuel_pct": round(start_fuel - stint_burn, 1),
+                }
+            )
+        # Prefer FM1 in Stint 1 when two plans are within 2.0s (better P20->P1 traffic pace + rain hedge),
+        # and among equal-time FM1 plans prefer pitting later (better weather visibility + lighter final stint).
+        score = total_time - (1.5 if stints[0]["fm"] == 1 else 0.0) - 0.05 * split[0]
+        return {
+            "score": score,
+            "total_time_est_s": round(total_time, 1),
+            "n_pits": len(split) - 1,
+            "pit_lap": split[0] if len(split) > 1 else None,
+            "pit_laps": [sum(split[: i + 1]) for i in range(len(split) - 1)],
+            "stints": stints,
+        }
+
+    # 0-stop
+    c0 = _eval_split((total_laps,))
+    if c0 is not None:
+        candidates.append(c0)
+    # 1-stop (e.g. 3+4 vs 4+3)
+    for s1 in range(1, total_laps):
+        c1 = _eval_split((s1, total_laps - s1))
+        if c1 is not None:
+            candidates.append(c1)
+    # 2-stop fallback (for thirsty cars if 1-stop is infeasible or slower)
+    if total_laps >= 3:
+        for s1 in range(1, total_laps - 1):
+            for s2 in range(1, total_laps - s1):
+                s3 = total_laps - s1 - s2
+                c2 = _eval_split((s1, s2, s3))
+                if c2 is not None:
+                    candidates.append(c2)
+
+    best = min(candidates, key=lambda c: c["score"])
+    split_str = "+".join(f"{st['laps']}L(FM{st['fm']})" for st in best["stints"])
+    best["summary"] = (
+        f"{best['n_pits']}-stop pit@L{best['pit_lap']} [{split_str}] est={best['total_time_est_s']:.1f}s"
+    )
+    del best["score"]
+    return best
+
+
+def recommend_live_fm(
+    fuel_pct,
+    s_m,
+    laps_left_after_current,
+    fuel_per_lap_fm1,
+    track_len_m=13525.0,
+    reserve_pct=4.5,
+):
+    """Recommend live FM (1..6) and whether an emergency pit-in is required on this lap.
+
+    `laps_left_after_current` is the number of FULL laps remaining in the current stint
+    AFTER the lap currently being driven (0 means pitting or finishing at end of this lap).
+    """
+    frac_rem = max(0.0, 1.0 - float(s_m) / max(float(track_len_m), 1.0))
+    stint_laps_rem = frac_rem + max(0, int(laps_left_after_current))
+    for fm in range(1, 7):
+        mult, _ = FUEL_MAP_TABLE[fm]
+        need = stint_laps_rem * fuel_per_lap_fm1 * mult + reserve_pct
+        if fuel_pct >= need:
+            return fm, False
+    # Even FM6 cannot cover the remaining stint -> must pit at end of current lap!
+    return 6, True
+
+
+def apply_fuel_map_mfd(press_fn, current_fm, target_fm, on_fuel_page=False, sleep_fn=time.sleep):
+    """Adjust GT7 MFD Fuel Map from current_fm to target_fm.
+
+    In GT7, from MFD page 1, pressing 'left' once opens page 6 (Fuel Map);
+    'up' moves FM1 -> FM6 (leaner), 'down' moves FM6 -> FM1 (richer).
+    """
+    current_fm = int(np.clip(current_fm, 1, 6))
+    target_fm = int(np.clip(target_fm, 1, 6))
+    if target_fm == current_fm:
+        return current_fm, on_fuel_page
+    if not on_fuel_page:
+        press_fn("left")
+        sleep_fn(0.20)
+        on_fuel_page = True
+    btn = "up" if target_fm > current_fm else "down"
+    for _ in range(abs(target_fm - current_fm)):
+        press_fn(btn)
+        sleep_fn(0.18)
+    return target_fm, on_fuel_page
 
 
 @dataclass(frozen=True)

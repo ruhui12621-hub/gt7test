@@ -135,12 +135,14 @@ class TrafficMPC:
         self.last_car = car
 
         on_straight = (v_kph >= 185.0) and (abs(kappa_cur) < 0.0018)
+        high_speed = v_kph >= 255.0
+        min_w = 60 if high_speed else 85
         gas_cap = 255
         brake_min = 0
 
-        if car is not None and abs(car.x) < 190 and car.width >= 85:
+        if car is not None and abs(car.x) < 190 and car.width >= min_w:
             self._streak += 1
-            if self._streak < 2 and self.evade_side == 0:
+            if self._streak < 2 and self.evade_side == 0 and not (high_speed or car.width >= 120):
                 return self.evade_m, 255, 0, "confirm"
             if self.prev_w is not None and (t - self.last_seen_t) < 0.6:
                 inst_dw = (car.width - self.prev_w) / max(t - self.last_seen_t, 0.05)
@@ -155,10 +157,11 @@ class TrafficMPC:
             ttc = rem_w / self.dw_dt if self.dw_dt > 12.0 else 9.9
             self.last_ttc = float(np.clip(ttc, 0.0, 9.9))
 
-            # 1. Straight-line slipstream: harvest brief tow when far (prob < 0.92, w < 120, TTC > 1.1s),
-            #    then pop out aggressively before getting stuck behind the bumper!
+            # 1. Straight-line slipstream: only for moderate-speed cars (< 255 kph) when far;
+            #    high-speed cars (e.g. 312 kph R34) close at 20-25 m/s and must pop out immediately!
             if (
                 on_straight
+                and not high_speed
                 and self.last_ttc > 1.1
                 and car.width < 120
                 and prob < 0.92
@@ -170,8 +173,8 @@ class TrafficMPC:
                 self.evade_m += float(np.clip(-self.evade_m, -5.0 * dt, 5.0 * dt))
                 return self.evade_m, 255, 0, self.mode
 
-            # 2. Active full-throttle overtaking / evasion line (straights AND corners!)
-            if car.width >= 105 or prob >= 0.88 or self.last_ttc <= 1.2:
+            # 2. Active overtaking / evasion line (straights AND corners!)
+            if high_speed or car.width >= 105 or prob >= 0.88 or self.last_ttc <= 1.4:
                 clr_l = corridor_clearance(frame, -1)
                 clr_r = corridor_clearance(frame, +1)
 
@@ -204,20 +207,30 @@ class TrafficMPC:
                 if best_side != 0:
                     self.evade_side = best_side
                     self.mode = "pass_fast"
-                    # Track-bounded lateral offset: never drive off asphalt into gravel in tight chicanes!
-                    max_lat = 2.4 if abs(kappa_cur) < 0.002 else 1.55
-                    mag = min(max_lat, float(np.interp(car.width, [115, 165, 225], [1.6, 2.1, 2.4])))
+                    # Track-bounded lateral offset: wider & faster pop-out on high-speed straights
+                    max_lat = (3.0 if high_speed else 2.4) if abs(kappa_cur) < 0.002 else 1.65
+                    mag = min(max_lat, float(np.interp(car.width, [70, 140, 210], [2.0, 2.5, max_lat])))
                     tgt = best_side * mag
-                    self.evade_m += float(np.clip(tgt - self.evade_m, -8.5 * dt, 8.5 * dt))
-                    return self.evade_m, 255, 0, self.mode
+                    ramp = 12.0 if high_speed else 8.5
+                    self.evade_m += float(np.clip(tgt - self.evade_m, -ramp * dt, ramp * dt))
+                    # Point-blank rear-end protection: if car is still dead ahead before lateral shift completes
+                    if abs(car.x) < 75:
+                        if car.width >= 220 or (high_speed and car.width >= 190):
+                            gas_cap = 0
+                            brake_min = 190
+                        elif car.width >= 185 or (high_speed and car.width >= 155):
+                            gas_cap = 110
+                    return self.evade_m, gas_cap, brake_min, self.mode
                 else:
                     # Both corridors genuinely blocked!
                     self.mode = "blocked"
-                    if car.width >= 245 and abs(car.x) < 75:
+                    brk_w = 190 if high_speed else 235
+                    lift_w = 140 if high_speed else 170
+                    if car.width >= brk_w and abs(car.x) < 85:
                         gas_cap = 0
                         brake_min = 240
-                    elif car.width >= 175:
-                        gas_cap = 150
+                    elif car.width >= lift_w:
+                        gas_cap = 120
                     return self.evade_m, gas_cap, brake_min, self.mode
 
             self.mode = "track"

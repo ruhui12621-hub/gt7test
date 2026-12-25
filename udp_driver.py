@@ -46,6 +46,7 @@ class UDPTrackDriver:
         mu=1.0,
         grip_scale=0.94,
         brake_scale=1.0,
+        steer_scale=1.0,
         mu_map=None,
     ):
         self.s = np.asarray(s, dtype=np.float64)
@@ -57,6 +58,7 @@ class UDPTrackDriver:
         self.v_top_kph = float(v_top_kph)
         self.grip_scale = float(grip_scale)
         self.brake_scale = float(brake_scale)
+        self.steer_scale = float(steer_scale)
         self.mu = float(mu)
         self.idx = None
         self.v_opt = None
@@ -170,7 +172,7 @@ class UDPTrackDriver:
         # Exact nonlinear GT7 speed-sensitive steering compensation (50-265 km/h)
         ff_scale = gt7_steer_scale(v_kph)
         fb_scale = 54000.0 * (ff_scale / 310275.0) ** 0.55
-        steer_ff = delta_ff * ff_scale
+        steer_ff = delta_ff * ff_scale * self.steer_scale
         steer_fb = (1.10 * psi_err + delta_ct) * fb_scale
         steer = int(np.clip(steer_ff + steer_fb, -31500, 31500))
 

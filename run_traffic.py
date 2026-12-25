@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 
 from bearing_model import Crossings, EntryGuard, Predictor
+from camera_view import ensure_bumper_cam, is_bumper_cam
 from gt7_telemetry import GT7Telemetry
 from highspeed import FastSpeed
 from pit_control import (
@@ -18,6 +19,7 @@ from pit_control import (
 )
 from pit_service import execute_pit_stop
 from radial import radial
+from strategy_model import apply_fuel_map_mfd, plan_race_stints, recommend_live_fm
 from tire_plan import aquaplane_cap_kph, wet_mu, wetness
 from traffic import TrafficLap
 from traffic_model import TrafficMPC, load_default_detector
@@ -66,6 +68,20 @@ def run(args):
     tel = GT7Telemetry(args.telemetry, timeout=0.002) if args.telemetry else None
     pkt = tel.poll() if tel else None
     start_lap = pkt["lap"] if pkt else None
+    start_fuel_pct = pkt["fuel_pct"] if pkt else 100.0
+    race_plan = (
+        plan_race_stints(args.fuel_per_lap, total_laps=args.total_laps)
+        if args.auto_strategy
+        else None
+    )
+    if race_plan is not None:
+        print("AUTO_STRATEGY:", race_plan["summary"], flush=True)
+    current_fm = 1
+    on_fuel_page = False
+    auto_pit_active = bool(args.pit_in)
+    auto_pit_laps_left = int(args.pit_laps_left)
+    live_fpl = float(args.fuel_per_lap)
+    last_fm_check_t = -10.0
     student = VisionStudentDriver(args.vision_student) if args.vision_student else None
     udp_map = args.track_map if args.track_map is not None else Path(__file__).with_name("track_udp_opt.npz")
     if not udp_map.exists():
@@ -77,6 +93,7 @@ def run(args):
             mu=args.mu,
             grip_scale=args.grip_scale,
             brake_scale=args.brake_scale,
+            steer_scale=args.steer_scale,
         )
         if args.udp_driver
         else None
@@ -102,6 +119,7 @@ def run(args):
             timeout_streak = 0
             grid_wait = None
             pit_handover = False
+            cam_checked = False
             with menu.Driver() as driver:
                 while True:
                     seq, im = capture(video)
@@ -119,6 +137,24 @@ def run(args):
                         continue
                     prev, previous = seq, im
                     lastframe = t
+                    if (
+                        not cam_checked
+                        and (started or t >= 2.2)
+                        and not is_bumper_cam(im)
+                    ):
+                        driver.close()
+                        ok_cam, n_sw, im_new = ensure_bumper_cam(
+                            lambda: capture(video), menu.press, max_switches=4, settle_s=0.35
+                        )
+                        driver.__enter__()
+                        cam_checked = True
+                        if im_new is not None:
+                            im = im_new
+                            previous = im
+                        lastframe = time.monotonic() - start
+                        print(f"auto_camera_switch ok={ok_cam} switches={n_sw}", flush=True)
+                    elif not cam_checked and started and is_bumper_cam(im):
+                        cam_checked = True
                     offset, near = measure(im)
                     pkt = tel.poll() if tel else None
                     v = (
@@ -218,7 +254,53 @@ def run(args):
                                 elif policy.v > v_cap - 12:
                                     g = min(g, 130)
                                 cmd = (cmd[0], g, b)
-                        if cmd is not None and args.pit_in:
+                        if (
+                            cmd is not None
+                            and race_plan is not None
+                            and pkt is not None
+                            and t - last_fm_check_t >= 4.0
+                        ):
+                            last_fm_check_t = t
+                            cur_lap = max(1, int(pkt["lap"]))
+                            if policy.pos > 3500 and start_fuel_pct > pkt["fuel_pct"] + 2.0:
+                                est_fpl = (start_fuel_pct - pkt["fuel_pct"]) / (policy.pos / 13525.0)
+                                live_fpl = float(np.clip(0.6 * live_fpl + 0.4 * est_fpl, 12.0, 50.0))
+                            pit_lap = race_plan["pit_lap"]
+                            if pit_lap is not None and cur_lap < pit_lap:
+                                laps_after = pit_lap - cur_lap
+                            elif pit_lap is not None and cur_lap == pit_lap:
+                                laps_after = 0
+                                auto_pit_active = True
+                                auto_pit_laps_left = max(1, args.total_laps - cur_lap)
+                            else:
+                                laps_after = max(0, args.total_laps - cur_lap)
+                            tgt_fm, must_pit = recommend_live_fm(
+                                pkt["fuel_pct"], policy.pos, laps_after, live_fpl
+                            )
+                            if must_pit and not auto_pit_active:
+                                auto_pit_active = True
+                                auto_pit_laps_left = max(1, args.total_laps - cur_lap)
+                                print(
+                                    f"AUTO_STRATEGY_EMERGENCY_PIT lap={cur_lap} fuel={pkt['fuel_pct']:.1f}%",
+                                    flush=True,
+                                )
+                            is_straight = (
+                                udp_drv is None
+                                or udp_drv.idx is None
+                                or abs(udp_drv.kappa[udp_drv.idx]) < 0.003
+                            )
+                            if tgt_fm != current_fm and is_straight:
+                                driver.close()
+                                current_fm, on_fuel_page = apply_fuel_map_mfd(
+                                    menu.press, current_fm, tgt_fm, on_fuel_page=on_fuel_page
+                                )
+                                driver.__enter__()
+                                lastframe = time.monotonic() - start
+                                print(
+                                    f"AUTO_STRATEGY_FM lap={cur_lap} fm={current_fm} fuel={pkt['fuel_pct']:.1f}%",
+                                    flush=True,
+                                )
+                        if cmd is not None and auto_pit_active:
                             if policy.pos >= 13150 and pit_autodrive_active(im):
                                 print(
                                     "pit_menu_detected",
@@ -411,10 +493,10 @@ def run(args):
             if pit_handover and args.telemetry:
                 execute_pit_stop(
                     tel_ip=args.telemetry,
-                    laps_left=args.pit_laps_left,
+                    laps_left=auto_pit_laps_left,
                     tire_right_taps=args.pit_tire_taps,
                     change_tires=True,
-                    fuel_per_lap=23.0,
+                    fuel_per_lap=live_fpl,
                     reserve_pct=6.0,
                     save_dir=root,
                     unpause_first=False,
@@ -525,6 +607,29 @@ if __name__ == "__main__":
         type=float,
         default=1.00,
         help="Braking deceleration multiplier for --udp-driver (default: 1.00; use ~0.76 for vintage 330 P4 brakes)",
+    )
+    parser.add_argument(
+        "--steer-scale",
+        type=float,
+        default=1.00,
+        help="Curvature feedforward steering multiplier for --udp-driver (default: 1.00; use ~1.25 for AWD/understeering cars like R34)",
+    )
+    parser.add_argument(
+        "--auto-strategy",
+        action="store_true",
+        help="Automatically plan 3-lap vs 4-lap pit stop upfront, adjust GT7 Fuel Map live, and pit automatically",
+    )
+    parser.add_argument(
+        "--fuel-per-lap",
+        type=float,
+        default=23.0,
+        help="Nominal FM1 fuel consumption %% per lap (e.g. 23.0 for R92CP, 28.0 for R34)",
+    )
+    parser.add_argument(
+        "--total-laps",
+        type=int,
+        default=7,
+        help="Expected total race laps for --auto-strategy (default: 7 for WTC 700 30-min)",
     )
     parser.add_argument(
         "--v-top",

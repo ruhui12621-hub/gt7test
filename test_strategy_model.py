@@ -1,6 +1,14 @@
 import unittest
 
-from strategy_model import RaceState, fuel_advice, simulate_p1, tire_advice
+from strategy_model import (
+    RaceState,
+    apply_fuel_map_mfd,
+    fuel_advice,
+    plan_race_stints,
+    recommend_live_fm,
+    simulate_p1,
+    tire_advice,
+)
 
 
 class TestStrategyModel(unittest.TestCase):
@@ -40,3 +48,41 @@ class TestStrategyModel(unittest.TestCase):
         )
         res2 = simulate_p1(hopeless, n=2000)
         self.assertLess(res2["p_win"], 0.01)
+
+    def test_plan_race_stints_r92cp_vs_r34(self):
+        # R92CP (~23%/lap): 4+3 all FM1, pit on Lap 4
+        p_r92 = plan_race_stints(23.0, total_laps=7)
+        self.assertEqual(p_r92["n_pits"], 1)
+        self.assertEqual(p_r92["pit_lap"], 4)
+        self.assertEqual([s["fm"] for s in p_r92["stints"]], [1, 1])
+
+        # R34 (~28%/lap) 7-lap dry: 3+4 (FM1 stint 1, FM4 stint 2), pit on Lap 3!
+        p_r34_dry = plan_race_stints(28.0, total_laps=7)
+        self.assertEqual(p_r34_dry["n_pits"], 1)
+        self.assertEqual(p_r34_dry["pit_lap"], 3)
+        self.assertEqual(p_r34_dry["stints"][0]["fm"], 1)
+        self.assertGreaterEqual(p_r34_dry["stints"][1]["fm"], 3)
+
+        # R34 (~28%/lap) 6-lap wet: 3+3 all FM1, pit on Lap 3!
+        p_r34_wet = plan_race_stints(28.0, total_laps=6)
+        self.assertEqual(p_r34_wet["n_pits"], 1)
+        self.assertEqual(p_r34_wet["pit_lap"], 3)
+        self.assertEqual([s["fm"] for s in p_r34_wet["stints"]], [1, 1])
+
+    def test_recommend_live_fm_and_mfd_switch(self):
+        # 16% fuel at start of lap with 0 laps after -> needs FM6 or pit
+        fm, must_pit = recommend_live_fm(16.0, 0.0, 0, 28.0)
+        self.assertEqual(fm, 6)
+        self.assertTrue(must_pit)
+        # 50% fuel at start of lap with 1 full lap after (2 laps total, 28%/lap -> 56% FM1, 43.7% FM4)
+        fm2, must_pit2 = recommend_live_fm(50.0, 0.0, 1, 28.0)
+        self.assertFalse(must_pit2)
+        self.assertIn(fm2, (3, 4))
+
+        presses = []
+        new_fm, on_page = apply_fuel_map_mfd(
+            lambda b: presses.append(b), 1, 4, on_fuel_page=False, sleep_fn=lambda _: None
+        )
+        self.assertEqual(new_fm, 4)
+        self.assertTrue(on_page)
+        self.assertEqual(presses, ["left", "up", "up", "up"])
