@@ -3,8 +3,7 @@ import unittest
 import numpy as np
 import torch
 
-from traffic import Car
-from traffic_model import TrafficMPC, TrafficNet, corridor_clearance, preprocess_frame
+from traffic_model import Car, TrafficMPC, TrafficNet, corridor_clearance, preprocess_frame
 
 
 def _asphalt_frame():

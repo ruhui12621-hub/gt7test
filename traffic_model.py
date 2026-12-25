@@ -9,6 +9,7 @@ augmentation, coupled with a TTC-aware trajectory planner that links:
   3. Last-resort collision braking only when both sides are genuinely blocked at point-blank range.
 """
 
+from collections import namedtuple
 from pathlib import Path
 
 import cv2
@@ -16,7 +17,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from traffic import Car
+Car = namedtuple("Car", ("x", "width"))
 
 ROI_Y0, ROI_Y1 = 200, 360
 ROI_X0, ROI_X1 = 160, 800

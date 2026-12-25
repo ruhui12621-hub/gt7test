@@ -1,9 +1,9 @@
 {
   "car_id": 210,
   "v_top_kph": 315.3,
-  "brake_scale": 1.041,
+  "brake_scale": 0.85,
   "brake_decel_med_ms2": 10.93,
-  "grip_scale": 1.05,
+  "grip_scale": 0.98,
   "latency_s": 0.096,
   "steer_global_mult": 1.268,
   "steer_v_knots": [
@@ -58,7 +58,7 @@
     3.33,
     0.0
   ],
-  "fuel_per_lap_fm1": 32.13,
+  "fuel_per_lap_fm1": 28.0,
   "samples": 12830,
   "distance_m": 13205.1
 }

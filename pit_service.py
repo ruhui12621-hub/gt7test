@@ -52,8 +52,8 @@ def execute_pit_stop(
     """
     import menu
     import video
+    from async_runner import capture_obs_frame as capture
     from gt7_telemetry import GT7Telemetry
-    from run_traffic import capture
 
     save_path = Path(save_dir) if save_dir else None
     if save_path:
