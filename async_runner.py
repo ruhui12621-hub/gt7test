@@ -452,7 +452,7 @@ def run_60hz_session(
                     and pit_exit_merge_lap != cur_lap_id
                     and 350.0 <= s_m <= 900.0
                     and u_info["dist_err"] > 2.5
-                    and (t < 1.5 or pkt["speed_kph"] < 140.0)
+                    and t < 3.0
                 ):
                     pit_exit_merge_end_s = s_m + 300.0
                     pit_exit_merge_lap = cur_lap_id
@@ -545,6 +545,8 @@ def run_60hz_session(
                         print(f"AUTO_STRATEGY_TIRE_PIT lap={cur_lap} front_wear={vis.front_wear:.2f}", flush=True)
 
                     tgt_fm, must_pit = recommend_live_fm(pkt["fuel_pct"], s_m, laps_after, live_fpl)
+                    # Cap live FM at FM3: crawling in FM4-6 loses 12-15 s/lap (worse than a quick fuel-only pit)
+                    tgt_fm = min(int(tgt_fm), 3)
                     # Only trigger emergency pit when fuel is genuinely low (< 36% = ~1.25 laps),
                     # never mid-stint with > 50% fuel from a transient total_laps flip
                     if must_pit and pkt["fuel_pct"] < 36.0 and not auto_pit_active:

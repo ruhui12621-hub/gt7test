@@ -189,6 +189,15 @@ def apply_clean_sim2real_ilc(session_csv, track_npz, out_npz, bin_m=50.0, mu_min
     k = np.ones(31, dtype=np.float64) / 31.0
     pad = np.concatenate([mu_map[-15:], mu_map, mu_map[:15]])
     mu_map = np.convolve(pad, k, mode="valid")
+    # Preserve Le Mans heavy-braking safety caps (prevents Chicane 2 / Mulsanne / Arnage / Ford overshoots)
+    for s0, s1, cap in (
+        (5650, 6080, 0.92),   # Chicane 2 heavy braking + evasion corridor
+        (7500, 8050, 0.86),   # Mulsanne downhill heavy braking
+        (9750, 10150, 0.88),  # Arnage
+        (13180, 13480, 0.78), # Ford Chicane 2 sausage curbs
+    ):
+        if s1 <= n:
+            mu_map[s0:s1] = np.minimum(mu_map[s0:s1], cap)
     d["mu_map"] = mu_map.astype(np.float32)
     np.savez(out_npz, **d)
     return {"boosted_bins": boosted, "trimmed_bins": trimmed, "skipped_bins": skipped, "out_npz": str(out_npz)}
