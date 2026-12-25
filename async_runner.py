@@ -80,7 +80,7 @@ class VisionWorker:
         self._stop = threading.Event()
         self._snap = VisionSnapshot()
         self._last_im = None
-        self._nav_state = {"v_kph": 100.0, "kappa_cur": 0.0, "kappa_ahead": 0.0}
+        self._nav_state = {"v_kph": 100.0, "kappa_cur": 0.0, "kappa_ahead": 0.0, "room_l": 3.2, "room_r": 3.2}
         self._smooth_wet = None
         self._smooth_wear = 0.0
         self._smooth_front_wear = 0.0
@@ -89,11 +89,13 @@ class VisionWorker:
         self._thread = None
         self._t0 = time.monotonic()
 
-    def update_nav(self, v_kph, kappa_cur, kappa_ahead):
+    def update_nav(self, v_kph, kappa_cur, kappa_ahead, room_left_m=3.2, room_right_m=3.2):
         with self._lock:
             self._nav_state["v_kph"] = float(v_kph)
             self._nav_state["kappa_cur"] = float(kappa_cur)
             self._nav_state["kappa_ahead"] = float(kappa_ahead)
+            self._nav_state["room_l"] = float(room_left_m)
+            self._nav_state["room_r"] = float(room_right_m)
 
     def snapshot(self):
         with self._lock:
@@ -133,11 +135,20 @@ class VisionWorker:
                 v_kph = self._nav_state["v_kph"]
                 k_cur = self._nav_state["kappa_cur"]
                 k_ahd = self._nav_state["kappa_ahead"]
+                room_l = self._nav_state["room_l"]
+                room_r = self._nav_state["room_r"]
 
             lat_bias, gas_cap, brk_min, mode = (0.0, 255, 0, "clear")
             if self.traffic_mpc is not None:
                 lat_bias, gas_cap, brk_min, mode = self.traffic_mpc.step(
-                    t, im, v_kph, k_cur, kappa_ahead=k_ahd, wetness=float(self._smooth_wet or 0.0)
+                    t,
+                    im,
+                    v_kph,
+                    k_cur,
+                    kappa_ahead=k_ahd,
+                    wetness=float(self._smooth_wet or 0.0),
+                    room_left_m=room_l,
+                    room_right_m=room_r,
                 )
 
             w_raw = wetness(im)
@@ -465,10 +476,13 @@ def run_60hz_session(
                         stuck_since = None
                     if t < recover_until:
                         cmd = (-int(np.sign(s_u) * 26000) if s_u != 0 else 26000, 0, 255)
+                room_l, room_r = udp_drv.corridor_bounds_at(idx) if hasattr(udp_drv, "corridor_bounds_at") else (3.2, 3.2)
                 vis_worker.update_nav(
                     pkt["speed_kph"],
                     float(udp_drv.kappa[idx]),
                     float(udp_drv.kappa[(idx + 280) % udp_drv.n]),
+                    room_left_m=room_l,
+                    room_right_m=room_r,
                 )
 
                 # Auto-strategy: fuel + tire-wear + visual MFD Fuel Map control

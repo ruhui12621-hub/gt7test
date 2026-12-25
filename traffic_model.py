@@ -119,10 +119,19 @@ def detect_road_obstacle(frame):
                 seg_tail = float(col_tail[i:j].max())
                 low_dark = float(dark[20:85, i:j].sum()) / max(w, 1)
                 if abs(cx) <= 145.0 and low_dark >= 3.0 and seg_tail >= 3.0:
-                    sc = w + 10.0 * seg_tail + 2.0 * seg_dark
-                    if sc > best_sc:
-                        best_sc = sc
-                        best = Car(float(cx), int(round(w * 1.45)))
+                    # Vertical geometry invariant: on a real car, the under-car shadow sits ON the road
+                    # (dark_y >= 26 -> y >= 291) and BELOW the glowing red taillights (dark_y >= tail_y + 3).
+                    # Rejects horizon red/white guardrail banners (e.g. RMC banners at y=265..285).
+                    d_rows = np.nonzero(dark[15:85, i:j])[0] + 15
+                    t_rows = np.nonzero(tail[5:75, i:j])[0] + 5
+                    if d_rows.size > 0 and t_rows.size > 0:
+                        dark_y = float(d_rows.mean())
+                        tail_y = float(t_rows.mean())
+                        if dark_y >= 26.0 and dark_y >= tail_y + 3.0:
+                            sc = w + 10.0 * seg_tail + 2.0 * seg_dark
+                            if sc > best_sc:
+                                best_sc = sc
+                                best = Car(float(cx), int(round(w * 1.45)))
             i = j
         else:
             i += 1
@@ -171,7 +180,18 @@ class TrafficMPC:
         self._streak = 0
         self._draft_t = 0.0
 
-    def step(self, t, frame, v_kph, kappa_cur, kappa_ahead=0.0, fallback_car=None, wetness=0.0):
+    def step(
+        self,
+        t,
+        frame,
+        v_kph,
+        kappa_cur,
+        kappa_ahead=0.0,
+        fallback_car=None,
+        wetness=0.0,
+        room_left_m=3.2,
+        room_right_m=3.2,
+    ):
         """Compute (lat_bias_m, gas_cap, brake_min, mode) jointly for speed + safety.
 
         - Holds slipstream (lat_bias_m = 0, full gas) on straights when TTC > 0.85s.
@@ -246,9 +266,10 @@ class TrafficMPC:
                 # On straights/grid launch (white start-box lines), 0.58 avoids unnecessary 'blocked' slams
                 min_clr = 0.58 if abs(kappa_cur) < 0.002 else 0.70
                 def _score(side, clr):
-                    if clr < min_clr:
+                    room = room_left_m if side == -1 else room_right_m
+                    if clr < min_clr or room < 1.0:
                         return -1.0
-                    s = clr
+                    s = clr + 0.15 * min(room, 3.0)
                     # Strong priority to pass on the side OPPOSITE the rival (never dive into a car's bumper
                     # just for corner outer-line or hysteresis bonus!)
                     if (side == 1 and car.x <= -15) or (side == -1 and car.x >= 15):
@@ -278,9 +299,9 @@ class TrafficMPC:
                 if best_side != 0:
                     self.evade_side = best_side
                     self.mode = "pass_fast"
-                    # Track-bounded smooth lateral offset: wide enough to clear a 1.9m car,
-                    # bounded so it never throws the car off track edges or causes high-speed tank-slappers
-                    max_lat = 2.1 if abs(kappa_cur) < 0.002 else 1.35
+                    # Track-bounded smooth lateral offset: strictly respects corridor room on chosen side
+                    side_room = (room_left_m if best_side == -1 else room_right_m) - 0.35
+                    max_lat = min(max(0.6, side_room), 2.1 if abs(kappa_cur) < 0.002 else 1.35)
                     mag = min(max_lat, float(np.interp(car.width, [55, 130, 200], [1.45, 1.85, max_lat])))
                     tgt = best_side * mag
                     ramp = 3.2 if abs(kappa_cur) < 0.002 else 2.2

@@ -147,19 +147,26 @@ def simulate_lap(
     start_idx=0,
     start_v_kph=150.0,
     max_time_s=360.0,
+    start_lat_offset_m=0.0,
+    mu_override=None,
+    bias_fn=None,
+    s_target_m=None,
 ):
-    """Run UDPTrackDriver in closed loop for one full 13.5 km lap in offline physics."""
+    """Run UDPTrackDriver / MPCTrackDriver in closed loop in offline physics (full lap or scenario)."""
     if params is None:
         params = VehicleParams()
     ref = np.load(ref_track_npz)
     rx_ref, rz_ref = ref["x"], ref["z"]
     n_ref = len(rx_ref)
 
-    # Initial state on reference track
-    x = float(rx_ref[start_idx])
-    z = float(rz_ref[start_idx])
+    # Initial state on reference track (with optional lateral offset for pit-exit scenarios)
     dx0 = float(rx_ref[(start_idx + 3) % n_ref] - rx_ref[start_idx])
     dz0 = float(rz_ref[(start_idx + 3) % n_ref] - rz_ref[start_idx])
+    dn0 = max(float(np.hypot(dx0, dz0)), 1e-6)
+    tfx0, tfz0 = dx0 / dn0, dz0 / dn0
+    trx0, trz0 = -tfz0, tfx0  # right normal
+    x = float(rx_ref[start_idx]) + float(start_lat_offset_m) * trx0
+    z = float(rz_ref[start_idx]) + float(start_lat_offset_m) * trz0
     psi = float(np.arctan2(dx0, dz0))  # heading: fx=sin(psi), fz=cos(psi)
     v = float(start_v_kph) / 3.6
 
@@ -181,11 +188,31 @@ def simulate_lap(
     curb_penalty_events = 0
     in_curb_violation = False
     completed = False
+    last_brk = 0
+    tank_slapper_flips = 0
+    last_st_sign = 0
+    last_st_t = -10.0
+    eff_mu = 1.0 if mu_override is None else float(mu_override)
+    target_prog = float(s_target_m) if s_target_m is not None else float(n_ref - 20)
 
     while t < max_time_s:
         fx, fz = float(np.sin(psi)), float(np.cos(psi))
         vx, vz = v * fx, v * fz
-        steer_cmd, gas_cmd, brk_cmd, info = driver.step(x, z, vx, vz, v * 3.6)
+        lat_bias = float(bias_fn(float(ref_idx), v * 3.6, last_brk)) if bias_fn is not None else 0.0
+        # Mirror async_runner heavy-braking bias clamp
+        if last_brk >= 150:
+            lat_bias = float(np.clip(lat_bias, -1.1, 1.1))
+        step_kw = {"lat_bias_m": lat_bias}
+        if mu_override is not None:
+            step_kw["mu"] = eff_mu
+        steer_cmd, gas_cmd, brk_cmd, info = driver.step(x, z, vx, vz, v * 3.6, **step_kw)
+        last_brk = int(brk_cmd)
+        if abs(steer_cmd) >= 24000:
+            sg = 1 if steer_cmd > 0 else -1
+            if last_st_sign != 0 and sg != last_st_sign and (t - last_st_t) <= 1.0:
+                tank_slapper_flips += 1
+            last_st_sign = sg
+            last_st_t = t
 
         # Apply actuation latency queue
         steer_act, gas_act, brk_act = cmd_q[0]
@@ -202,7 +229,7 @@ def simulate_lap(
         # Positive steer turns right in (x, z) where rx=-fz, rz=fx
         # For fx=sin(psi), fz=cos(psi), right vector is (-cos(psi), sin(psi)) -> d(psi)/dt < 0
         yaw_des = -(v / params.wheelbase_m) * float(np.tan(np.clip(delta, -0.55, 0.55)))
-        a_lat_max = params.a_lat_base + params.aero_lat_k * v * v
+        a_lat_max = (params.a_lat_base + params.aero_lat_k * v * v) * eff_mu
         # Steering saturation understeer realism: pinning full lock reduces effective front grip
         if abs(steer_act) >= 30500:
             a_lat_max *= 0.90
@@ -215,7 +242,7 @@ def simulate_lap(
         long_avail = float(np.sqrt(max(0.15, 1.0 - 0.65 * lat_usage * lat_usage)))
 
         if brk_act > 0:
-            a_brk = (params.a_brk_base + params.aero_brk_k * v * v) * (brk_act / 255.0) * long_avail
+            a_brk = (params.a_brk_base + params.aero_brk_k * v * v) * eff_mu * (brk_act / 255.0) * long_avail
             a_long = -a_brk
         elif gas_act > 0:
             if params.acc_v_knots and params.acc_a_knots:
@@ -270,7 +297,7 @@ def simulate_lap(
         errs_opt.append(info["dist_err"])
         errs_ref.append(e_ref)
 
-        if s_prog >= n_ref - 20:
+        if s_prog >= target_prog:
             completed = True
             break
 
@@ -288,6 +315,7 @@ def simulate_lap(
         "off_track_steps": int(off_track_steps),
         "curb_violation_steps": int(curb_violation_steps),
         "curb_penalty_events": int(curb_penalty_events),
+        "tank_slapper_flips": int(tank_slapper_flips),
         "xs": np.array(xs, dtype=np.float64),
         "zs": np.array(zs, dtype=np.float64),
         "vs": np.array(vs, dtype=np.float64),

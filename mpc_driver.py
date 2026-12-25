@@ -59,6 +59,26 @@ class MPCTrackDriver(UDPTrackDriver):
             return float(np.interp(max(float(v_kph), 0.0), self.acc_v_knots, self.acc_a_knots))
         return max(0.4, 9.5 * max(0.0, 1.0 - (v_kph / max(self.v_top_kph, 100.0)) ** 1.8))
 
+    def corridor_bounds_at(self, idx):
+        """Return (room_left_m, room_right_m) available track width from racing line to track edges."""
+        i0 = int(idx) % self.n
+        k_cur = float(self.kappa[i0])
+        k_ahd = float(self.kappa[(i0 + 180) % self.n])
+        room_l, room_r = 3.2, 3.2
+        if abs(k_cur) >= 0.0025:
+            # Inside corner: racing line hugs the INSIDE apex edge
+            if k_cur > 0:  # Right turn -> apex is on the RIGHT
+                room_r, room_l = 1.25, 3.0
+            else:          # Left turn -> apex is on the LEFT
+                room_l, room_r = 1.25, 3.0
+        elif abs(k_ahd) >= 0.0028:
+            # Corner entry / braking zone: racing line hugs the OUTSIDE edge
+            if k_ahd > 0:  # Approaching RIGHT turn -> entry is on the LEFT edge
+                room_l, room_r = 1.25, 3.2
+            else:          # Approaching LEFT turn -> entry is on the RIGHT edge
+                room_r, room_l = 1.25, 3.2
+        return room_l, room_r
+
     def _solve_ltv_lateral(self, e_y0, e_psi0, v_seq, k_seq):
         """Exact 2x2 finite-horizon affine LTV-LQR backward Riccati + forward rollout (<0.2 ms)."""
         H = self.horizon
@@ -172,9 +192,13 @@ class MPCTrackDriver(UDPTrackDriver):
         else:
             fx, fz = tfx, tfz
 
+        # Corridor-bounded lateral bias: never command a target outside the left/right asphalt edges!
+        room_l, room_r = self.corridor_bounds_at(i0)
+        bounded_bias = float(np.clip(lat_bias_m, -max(0.0, room_l - 0.35), max(0.0, room_r - 0.35)))
+
         # Signed Frenet errors: e_y > 0 means car is LEFT of track; e_psi > 0 means track is RIGHT of nose
         rel_x, rel_z = self.x[i0] - x, self.z[i0] - z
-        e_y = rel_x * trx + rel_z * trz + float(lat_bias_m)
+        e_y = rel_x * trx + rel_z * trz + bounded_bias
         h_dot = fx * tfx + fz * tfz
         h_cross = tfx * (-fz) + tfz * fx
         e_psi = float(np.arctan2(h_cross, h_dot))
@@ -222,8 +246,8 @@ class MPCTrackDriver(UDPTrackDriver):
                 lat_ratio = a_lat_k / lat_lim_k
                 if lat_ratio > 1.05:
                     v_lim_seq[k] = min(v_lim_seq[k], vk * float(np.sqrt(1.02 / lat_ratio)))
-            if abs(ey_seq[k + 1]) > 2.2:
-                v_lim_seq[k] *= 0.95
+            if abs(ey_seq[k + 1]) > 2.2 or ey_seq[k + 1] > room_l or ey_seq[k + 1] < -room_r:
+                v_lim_seq[k] *= 0.94
 
         # Re-integrate realistic friction-circle speed rollout for Pass 2
         v_seq2 = np.empty(H, dtype=np.float64)
