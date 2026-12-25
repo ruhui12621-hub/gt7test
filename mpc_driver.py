@@ -44,6 +44,7 @@ class MPCTrackDriver(UDPTrackDriver):
         self.acc_v_knots = None if acc_v_knots is None else np.asarray(acc_v_knots, dtype=np.float64)
         self.acc_a_knots = None if acc_a_knots is None else np.asarray(acc_a_knots, dtype=np.float64)
         self._prev_delta = 0.0
+        self._grip_hat = 1.0  # Real-time online grip estimator from yaw_rate vs commanded delta
         super().__init__(*args, **kwargs)
 
     @classmethod
@@ -138,9 +139,23 @@ class MPCTrackDriver(UDPTrackDriver):
         tire_wear=0.0,
     ):
         """Compute joint optimal (steer, gas, brake, info) via 60 Hz receding-horizon LTV-MPC."""
+        # Real-time online grip estimator (mu_hat) from measured yaw_rate vs commanded turning:
+        # Detects understeer (|yaw_rate| < expected) or oversteer (|yaw_rate| > expected) within 0.3s
+        v_ms_cur = max(float(v_kph) / 3.6, 5.0)
+        if v_kph > 65.0 and abs(self._prev_delta) > 0.025 and abs(yaw_rate) > 0.05:
+            expected_yaw = (v_ms_cur / 2.8) * abs(self._prev_delta)
+            ratio = abs(yaw_rate) / max(expected_yaw, 1e-3)
+            # Understeer (ratio < 0.72) or oversteer (ratio > 1.35) lowers online grip_hat smoothly
+            if ratio < 0.72 or ratio > 1.35:
+                self._grip_hat = max(0.76, self._grip_hat - 0.008)
+            else:
+                self._grip_hat = min(1.0, self._grip_hat + 0.003)
+        else:
+            self._grip_hat = min(1.0, self._grip_hat + 0.002)
+
         if mu is not None:
             wear_factor = 1.0 - 0.34 * max(0.0, float(tire_wear) - 0.50) / 0.50
-            self.set_mu(float(mu) * wear_factor)
+            self.set_mu(float(mu) * wear_factor * self._grip_hat)
         i0, dist_err = self._locate(x, z)
 
         spd = float(np.hypot(vx, vz))
@@ -232,8 +247,13 @@ class MPCTrackDriver(UDPTrackDriver):
         self._prev_delta = 0.65 * delta_0 + 0.35 * self._prev_delta
 
         # Convert optimal steering angle delta_0 -> DualSense steer command with per-car K_steer(v)
+        # Separate kinematic feedforward (capped at 24,500 for feedback headroom) from LTV feedback
         ff_scale_eff = self._steer_scale_at(v_kph)
-        steer_raw = delta_0 * ff_scale_eff
+        d_ff_0 = float(np.arctan(2.8 * k_seq[0]))
+        d_fb_0 = delta_0 - d_ff_0
+        steer_ff = float(np.clip(d_ff_0 * ff_scale_eff, -24500.0, 24500.0))
+        steer_fb = d_fb_0 * ff_scale_eff
+        steer_raw = steer_ff + steer_fb
 
         # Yaw-rate oversteer damping (active when rear breaks loose > 10% slip)
         slip_stab = 0.0
