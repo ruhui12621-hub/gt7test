@@ -545,8 +545,8 @@ def run_60hz_session(
                         print(f"AUTO_STRATEGY_TIRE_PIT lap={cur_lap} front_wear={vis.front_wear:.2f}", flush=True)
 
                     tgt_fm, must_pit = recommend_live_fm(pkt["fuel_pct"], s_m, laps_after, live_fpl)
-                    # Cap live FM at FM3: crawling in FM4-6 loses 12-15 s/lap (worse than a quick fuel-only pit)
-                    tgt_fm = min(int(tgt_fm), 3)
+                    # Allow up to FM4 with zero-blackout drive+button to unlock true 1-stop (3L+4L) + lower tire wear
+                    tgt_fm = min(int(tgt_fm), 4)
                     # Only trigger emergency pit when fuel is genuinely low (< 36% = ~1.25 laps),
                     # never mid-stint with > 50% fuel from a transient total_laps flip
                     if must_pit and pkt["fuel_pct"] < 36.0 and not auto_pit_active:
