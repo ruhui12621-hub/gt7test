@@ -1,0 +1,73 @@
+import unittest
+import numpy as np
+
+from mfd_nav import detect_mfd_page, detect_tire_wear, navigate_to_fuel_map
+
+
+def _blank():
+    return np.full((540, 960, 3), 30, dtype=np.uint8)
+
+
+class TestMfdNav(unittest.TestCase):
+    def test_detect_tire_wear_fresh_vs_worn(self):
+        fresh = _blank()
+        # White vertical bars in all 4 boxes
+        fresh[462:486, 192:202] = (230, 230, 230)
+        fresh[462:486, 233:243] = (230, 230, 230)
+        fresh[492:516, 192:202] = (230, 230, 230)
+        fresh[492:516, 233:243] = (230, 230, 230)
+        w0 = detect_tire_wear(fresh)
+        self.assertEqual(w0["max"], 0.0)
+
+        worn = fresh.copy()
+        # Turn front tires bright red (BGR = 0,0,230)
+        worn[462:486, 192:202] = (0, 0, 230)
+        worn[462:486, 233:243] = (0, 0, 230)
+        w1 = detect_tire_wear(worn)
+        self.assertGreater(w1["front_max"], 0.85)
+        self.assertEqual(w1["rear_max"], 0.0)
+
+    def test_detect_mfd_pages(self):
+        fm = _blank()
+        fm[430:460, 460:475] = (40, 220, 40)  # green LEAN
+        fm[460:490, 460:475] = (20, 20, 230)  # red POWER
+        self.assertEqual(detect_mfd_page(fm), "fuel_map")
+
+        bb = _blank()
+        bb[430:455, 450:510] = (10, 10, 225)  # red arc
+        self.assertEqual(detect_mfd_page(bb), "brake_balance")
+
+        td = _blank()
+        td[430:455, 450:510] = (10, 220, 235)  # yellow arc
+        self.assertEqual(detect_mfd_page(td), "torque_dist")
+
+        self.assertEqual(detect_mfd_page(_blank()), "other")
+
+    def test_navigate_to_fuel_map_skips_torque_and_brake(self):
+        td = _blank()
+        td[430:455, 450:510] = (10, 220, 235)
+        bb = _blank()
+        bb[430:455, 450:510] = (10, 10, 225)
+        fm = _blank()
+        fm[430:460, 460:475] = (40, 220, 40)
+        fm[460:490, 460:475] = (20, 20, 230)
+
+        seq = [_blank(), td, bb, fm]
+        state = {"i": 0}
+        presses = []
+
+        def cap():
+            return seq[min(state["i"], len(seq) - 1)]
+
+        def press(btn):
+            presses.append(btn)
+            state["i"] += 1
+
+        ok, taps = navigate_to_fuel_map(cap, press, max_taps=6, sleep_fn=lambda _: None)
+        self.assertTrue(ok)
+        self.assertEqual(taps, 3)
+        self.assertEqual(presses, ["left", "left", "left"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,487 @@
+"""Decoupled 60 Hz UDP motion control loop + 15 Hz asynchronous vision perception thread.
+
+Eliminates the 5-20 Hz OBS video-capture bottleneck from the closed-loop steering/throttle/brake
+controller:
+  - Main thread runs at ~60 Hz (~16.7 ms) directly on Salsa20 UDP telemetry (position, velocity,
+    yaw_rate, 4-wheel slip ratios, fuel_pct, car_id) -> menu.Driver().update().
+  - Background VisionWorker thread runs at ~15-20 Hz on OBS frames -> TrafficMPC, wetness,
+    4-wheel HUD tire wear, pit modal detection, Bumper Cam verification, and MFD page detection.
+  - Logs full 60 Hz telemetry to `udp_60hz.csv` for 1-lap online Vehicle ID and automatic ILC.
+"""
+
+import argparse
+import csv
+import threading
+import time
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from camera_view import ensure_bumper_cam, is_bumper_cam
+from gt7_telemetry import GT7Telemetry
+from mfd_nav import detect_mfd_page, detect_tire_wear, navigate_to_fuel_map
+from pit_control import (
+    compute_pit_speed_profile,
+    pit_autodrive_active,
+    pit_waypoint_command,
+)
+from pit_service import execute_pit_stop
+from strategy_model import apply_fuel_map_mfd, plan_race_stints, recommend_live_fm
+from tire_plan import aquaplane_cap_kph, wet_mu, wetness
+from traffic_model import TrafficMPC, load_default_detector
+from udp_driver import UDPTrackDriver
+
+
+@dataclass(frozen=True)
+class VisionSnapshot:
+    lat_bias_m: float = 0.0
+    gas_cap: int = 255
+    brake_min: int = 0
+    mpc_mode: str = "clear"
+    wetness: float = 0.0
+    tire_wear: float = 0.0
+    front_wear: float = 0.0
+    pit_modal: bool = False
+    bumper_cam: bool = True
+    mfd_page: str = "other"
+    frame_seq: int = 0
+    ts: float = 0.0
+
+
+class VisionWorker:
+    """Asynchronous 15-20 Hz vision perception worker feeding VisionSnapshot to 60 Hz control."""
+
+    def __init__(self, capture_fn, traffic_mpc=None, save_dir=None, save_hz=1.0):
+        self.capture_fn = capture_fn
+        self.traffic_mpc = traffic_mpc
+        self.save_dir = Path(save_dir) if save_dir else None
+        self.save_hz = float(save_hz)
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._snap = VisionSnapshot()
+        self._last_im = None
+        self._nav_state = {"v_kph": 100.0, "kappa_cur": 0.0, "kappa_ahead": 0.0}
+        self._smooth_wet = None
+        self._thread = None
+        self._t0 = time.monotonic()
+
+    def update_nav(self, v_kph, kappa_cur, kappa_ahead):
+        with self._lock:
+            self._nav_state["v_kph"] = float(v_kph)
+            self._nav_state["kappa_cur"] = float(kappa_cur)
+            self._nav_state["kappa_ahead"] = float(kappa_ahead)
+
+    def snapshot(self):
+        with self._lock:
+            return self._snap
+
+    def last_frame(self):
+        with self._lock:
+            return self._last_im
+
+    def start(self):
+        self._t0 = time.monotonic()
+        self._thread = threading.Thread(target=self._loop, name="VisionWorker", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.5)
+
+    def _loop(self):
+        last_seq = -1
+        last_save = -1.0
+        save_idx = 0
+        while not self._stop.is_set():
+            try:
+                seq, im = self.capture_fn()
+            except Exception:
+                time.sleep(0.02)
+                continue
+            if seq == last_seq or im is None:
+                time.sleep(0.01)
+                continue
+            last_seq = seq
+            t = time.monotonic() - self._t0
+
+            with self._lock:
+                v_kph = self._nav_state["v_kph"]
+                k_cur = self._nav_state["kappa_cur"]
+                k_ahd = self._nav_state["kappa_ahead"]
+
+            lat_bias, gas_cap, brk_min, mode = (0.0, 255, 0, "clear")
+            if self.traffic_mpc is not None:
+                lat_bias, gas_cap, brk_min, mode = self.traffic_mpc.step(
+                    t, im, v_kph, k_cur, kappa_ahead=k_ahd
+                )
+
+            w_raw = wetness(im)
+            if w_raw is not None:
+                self._smooth_wet = (
+                    w_raw if self._smooth_wet is None else 0.75 * self._smooth_wet + 0.25 * w_raw
+                )
+            wear = detect_tire_wear(im)
+            pit_mod = pit_autodrive_active(im)
+            bcam = is_bumper_cam(im)
+            mfd = detect_mfd_page(im)
+
+            snap = VisionSnapshot(
+                lat_bias_m=float(lat_bias),
+                gas_cap=int(gas_cap),
+                brake_min=int(brk_min),
+                mpc_mode=str(mode),
+                wetness=float(self._smooth_wet or 0.0),
+                tire_wear=float(wear["max"]),
+                front_wear=float(wear["front_max"]),
+                pit_modal=bool(pit_mod),
+                bumper_cam=bool(bcam),
+                mfd_page=str(mfd),
+                frame_seq=int(seq),
+                ts=float(t),
+            )
+            with self._lock:
+                self._snap = snap
+                self._last_im = im
+
+            if self.save_dir is not None and self.save_hz > 0 and (t - last_save) >= (1.0 / self.save_hz):
+                last_save = t
+                cv2.imwrite(str(self.save_dir / f"v_{save_idx:04d}.jpg"), im)
+                save_idx += 1
+
+
+def capture_obs_frame(video_mod):
+    meta, raw = video_mod.capture(timeout=0.35)
+    h, w = meta["height"], meta["width"]
+    if abs(w / h - 16 / 9) > 0.01 or meta.get("age_ms", 0) > 400:
+        raise RuntimeError("unexpected or stale video")
+    rgba = np.frombuffer(raw, np.uint8).reshape(h, w, 4)
+    small = cv2.resize(rgba, (960, 540), interpolation=cv2.INTER_AREA)
+    return meta["frame"], cv2.cvtColor(small, cv2.COLOR_RGBA2BGR)
+
+
+def run_60hz_session(
+    session_dir,
+    track_map,
+    telemetry_ip="192.168.123.8",
+    seconds=340.0,
+    v_top=315.0,
+    grip_scale=0.96,
+    brake_scale=0.80,
+    steer_scale=1.25,
+    tire="IM",
+    auto_mu=True,
+    one_lap=True,
+    rolling_start=False,
+    auto_strategy=True,
+    fuel_per_lap=28.0,
+    total_laps=7,
+    pit_in=False,
+    pit_laps_left=3,
+    pit_tire_taps=1,
+    tire_wear_pit_thresh=0.75,
+    profile_path=None,
+    menu_mod=None,
+    video_mod=None,
+    tel_obj=None,
+):
+    """Run a decoupled 60 Hz UDP closed-loop session with 15 Hz async vision."""
+    if menu_mod is None:
+        import menu as menu_mod
+    if video_mod is None:
+        import video as video_mod
+
+    cv2.setNumThreads(1)
+    root = Path(session_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    stop_file = root / "stoprun"
+    stop_file.write_text("run")
+
+    # Optional per-car auto-calibrated profile JSON
+    steer_v_knots, steer_s_knots, speed_caps = None, None, None
+    if profile_path is not None and Path(profile_path).exists():
+        import json
+        prof = json.loads(Path(profile_path).read_text(encoding="utf-8"))
+        v_top = float(prof.get("v_top_kph", v_top))
+        brake_scale = float(prof.get("brake_scale", brake_scale))
+        grip_scale = float(prof.get("grip_scale", grip_scale))
+        fuel_per_lap = float(prof.get("fuel_per_lap_fm1", fuel_per_lap))
+        if "steer_v_knots" in prof and "steer_s_knots" in prof:
+            steer_v_knots = prof["steer_v_knots"]
+            steer_s_knots = prof["steer_s_knots"]
+            if max(steer_v_knots) >= 290.0:
+                speed_caps = ()  # High-speed steering calibrated -> lift 245 km/h cap!
+        print(f"LOADED_PROFILE: {profile_path} v_top={v_top:.1f} brake={brake_scale:.2f} grip={grip_scale:.2f}", flush=True)
+
+    udp_drv = UDPTrackDriver.from_npz(
+        track_map,
+        v_top_kph=v_top,
+        mu=wet_mu(tire, 0.0) if auto_mu else 1.0,
+        grip_scale=grip_scale,
+        brake_scale=brake_scale,
+        steer_scale=steer_scale,
+        steer_v_knots=steer_v_knots,
+        steer_s_knots=steer_s_knots,
+        speed_caps=speed_caps,
+    )
+    pit_wps_path = Path(__file__).with_name("pit_waypoints.npy")
+    pit_wps = np.load(pit_wps_path) if pit_wps_path.exists() else None
+
+    tel = tel_obj if tel_obj is not None else GT7Telemetry(telemetry_ip, timeout=0.002)
+    traffic_mpc = TrafficMPC(load_default_detector())
+    vis_worker = VisionWorker(
+        lambda: capture_obs_frame(video_mod),
+        traffic_mpc=traffic_mpc,
+        save_dir=root,
+        save_hz=1.0,
+    )
+
+    race_plan = plan_race_stints(fuel_per_lap, total_laps=total_laps) if auto_strategy else None
+    if race_plan is not None:
+        print("AUTO_STRATEGY:", race_plan["summary"], flush=True)
+
+    if menu_mod.call("status") != "READY" or menu_mod.press("cross") != "OK":
+        raise RuntimeError("resume failed")
+
+    vis_worker.start()
+    csv_path = root / "udp_60hz.csv"
+    pit_handover = False
+    auto_pit_active = bool(pit_in)
+    auto_pit_laps_left = int(pit_laps_left)
+    live_fpl = float(fuel_per_lap)
+    current_fm = 1
+    on_fuel_page = False
+    cam_checked = False
+    grid_wait = None
+    start_lap = None
+    start_fuel_pct = None
+    start_fuel_s = None
+    last_fm_check_t = -10.0
+    pit_state = {}
+    ticks = 0
+    t0 = time.monotonic()
+
+    try:
+        with csv_path.open("w", newline="", buffering=1) as cf, menu_mod.Driver() as driver:
+            writer = csv.writer(cf)
+            writer.writerow([
+                "t", "s_m", "x", "z", "vx", "vz", "speed_kph", "yaw_rate",
+                "front_slip", "rear_slip", "steer", "gas", "brake", "lat_err",
+                "mu", "fuel_pct", "tire_wear", "wetness", "mpc_mode", "lap", "car_id",
+            ])
+            while True:
+                t = time.monotonic() - t0
+                if t > seconds or stop_file.read_text().strip() == "stop":
+                    break
+
+                pkt = tel.poll()
+                if pkt is None or not pkt["on_track"]:
+                    time.sleep(0.004)
+                    continue
+                if pkt["paused"]:
+                    time.sleep(0.01)
+                    continue
+
+                vis = vis_worker.snapshot()
+                # Rolling start handover: wait until car is moving > 45 kph and past intro
+                if rolling_start and t < 1.2:
+                    driver.update(0, 212, 0, lease_ms=150)
+                    time.sleep(0.012)
+                    continue
+
+                # Auto Bumper Cam check once live vision frame arrives
+                if not cam_checked and vis.frame_seq > 0 and t >= 1.5:
+                    if not vis.bumper_cam:
+                        driver.close()
+                        ok_cam, n_sw, _ = ensure_bumper_cam(
+                            lambda: capture_obs_frame(video_mod), menu_mod.press, max_switches=4, settle_s=0.35
+                        )
+                        driver.__enter__()
+                        print(f"auto_camera_switch ok={ok_cam} switches={n_sw}", flush=True)
+                    cam_checked = True
+
+                live_mu = wet_mu(tire, vis.wetness) if auto_mu else 1.0
+                s_u, g_u, b_u, u_info = udp_drv.step(
+                    pkt["x"],
+                    pkt["z"],
+                    pkt["vx"],
+                    pkt["vz"],
+                    pkt["speed_kph"],
+                    mu=live_mu,
+                    lat_bias_m=vis.lat_bias_m,
+                    front_slip=pkt["front_slip"],
+                    rear_slip=pkt["rear_slip"],
+                    yaw_rate=pkt["yaw_rate"],
+                    tire_wear=vis.tire_wear,
+                )
+                g_u = min(g_u, vis.gas_cap)
+                if vis.brake_min > b_u:
+                    b_u = vis.brake_min
+                    g_u = 0
+
+                if auto_mu:
+                    v_cap = aquaplane_cap_kph(tire, vis.wetness)
+                    if v_cap is not None:
+                        if pkt["speed_kph"] > v_cap:
+                            g_u = 0
+                        elif pkt["speed_kph"] > v_cap - 12:
+                            g_u = min(g_u, 130)
+
+                cmd = (s_u, g_u, b_u)
+                s_m = u_info["s_m"]
+                idx = udp_drv.idx or 0
+                vis_worker.update_nav(
+                    pkt["speed_kph"],
+                    float(udp_drv.kappa[idx]),
+                    float(udp_drv.kappa[(idx + 280) % udp_drv.n]),
+                )
+
+                # Auto-strategy: fuel + tire-wear + visual MFD Fuel Map control
+                if race_plan is not None and t - last_fm_check_t >= 4.0:
+                    last_fm_check_t = t
+                    cur_lap = max(1, int(pkt["lap"]))
+                    if start_fuel_pct is None and pkt["fuel_pct"] > 0:
+                        start_fuel_pct = float(pkt["fuel_pct"])
+                        start_fuel_s = float(s_m)
+                    elif (
+                        start_fuel_pct is not None
+                        and start_fuel_s is not None
+                        and (s_m - start_fuel_s) >= 7000
+                        and start_fuel_pct > pkt["fuel_pct"] + 4.0
+                    ):
+                        est_fpl = (start_fuel_pct - pkt["fuel_pct"]) / ((s_m - start_fuel_s) / 13525.0)
+                        live_fpl = float(np.clip(0.65 * fuel_per_lap + 0.35 * est_fpl, 12.0, 48.0))
+
+                    pit_lap = race_plan["pit_lap"]
+                    if pit_lap is not None and cur_lap < pit_lap:
+                        laps_after = pit_lap - cur_lap
+                    elif pit_lap is not None and cur_lap == pit_lap:
+                        laps_after = 0
+                        auto_pit_active = True
+                        auto_pit_laps_left = max(1, total_laps - cur_lap)
+                    else:
+                        laps_after = max(0, total_laps - cur_lap)
+
+                    # Tire-wear pit trigger: pit if front/max wear >= threshold before grip cliff
+                    if vis.front_wear >= tire_wear_pit_thresh and not auto_pit_active and cur_lap < total_laps:
+                        auto_pit_active = True
+                        auto_pit_laps_left = max(1, total_laps - cur_lap)
+                        print(f"AUTO_STRATEGY_TIRE_PIT lap={cur_lap} front_wear={vis.front_wear:.2f}", flush=True)
+
+                    tgt_fm, must_pit = recommend_live_fm(pkt["fuel_pct"], s_m, laps_after, live_fpl)
+                    if must_pit and not auto_pit_active:
+                        auto_pit_active = True
+                        auto_pit_laps_left = max(1, total_laps - cur_lap)
+                        print(f"AUTO_STRATEGY_EMERGENCY_PIT lap={cur_lap} fuel={pkt['fuel_pct']:.1f}%", flush=True)
+
+                    if tgt_fm != current_fm and abs(udp_drv.kappa[idx]) < 0.0018 and pkt["speed_kph"] > 150.0:
+                        driver.close()
+                        ok_nav, _ = navigate_to_fuel_map(
+                            lambda: capture_obs_frame(video_mod), menu_mod.press, max_taps=8
+                        )
+                        if ok_nav:
+                            current_fm, on_fuel_page = apply_fuel_map_mfd(
+                                menu_mod.press, current_fm, tgt_fm, on_fuel_page=True
+                            )
+                            print(f"AUTO_STRATEGY_FM lap={cur_lap} fm={current_fm} fuel={pkt['fuel_pct']:.1f}%", flush=True)
+                        driver.__enter__()
+
+                # Pit lane handover
+                if auto_pit_active:
+                    if s_m >= 13150 and vis.pit_modal:
+                        print("pit_menu_detected", round(t, 2), round(s_m, 1), flush=True)
+                        pit_handover = True
+                        break
+                    if (
+                        pit_wps is not None
+                        and (s_m >= 12700 or pit_state.get("udp_pit"))
+                        and np.hypot(pit_wps[:, 0] - pkt["x"], pit_wps[:, 1] - pkt["z"]).min() < 35.0
+                    ):
+                        pit_state["udp_pit"] = True
+                        pit_v_prof = compute_pit_speed_profile(pit_wps, mu=min(0.88, live_mu * 0.94))
+                        cmd = pit_waypoint_command(
+                            pkt["x"], pkt["z"], pkt["vx"], pkt["vz"], pkt["speed_kph"],
+                            pit_wps, v_profile_kph=pit_v_prof,
+                        )
+                        if pkt["speed_kph"] < 5.0 and np.hypot(pit_wps[-1, 0] - pkt["x"], pit_wps[-1, 1] - pkt["z"]) < 25.0:
+                            print("pit_autodrive_reached", round(t, 2), flush=True)
+                            pit_handover = True
+                            break
+
+                # Lap-complete detection with grid-start protection
+                if grid_wait is None:
+                    grid_wait = bool(s_m > 13000)
+                if grid_wait and s_m < 3000:
+                    grid_wait = False
+                if one_lap and not auto_pit_active and not grid_wait:
+                    if (start_lap is None or start_lap == 0) and s_m > 300 and pkt["lap"] >= 1:
+                        start_lap = pkt["lap"]
+                    if start_lap is not None and start_lap >= 1 and s_m >= 12700 and pkt["lap"] > start_lap:
+                        print(f"lap_complete {t:.3f} {s_m:.1f} tel_lap={pkt['lap']} ctrl_hz={ticks/max(t,0.1):.1f}", flush=True)
+                        break
+
+                driver.update(*cmd, lease_ms=150)
+                ticks += 1
+                writer.writerow([
+                    f"{t:.4f}", f"{s_m:.2f}", f"{pkt['x']:.3f}", f"{pkt['z']:.3f}",
+                    f"{pkt['vx']:.3f}", f"{pkt['vz']:.3f}", f"{pkt['speed_kph']:.2f}",
+                    f"{pkt['yaw_rate']:.4f}", f"{pkt['front_slip']:.4f}", f"{pkt['rear_slip']:.4f}",
+                    cmd[0], cmd[1], cmd[2], f"{u_info['dist_err']:.3f}",
+                    f"{live_mu:.3f}", f"{pkt['fuel_pct']:.2f}", f"{vis.tire_wear:.3f}",
+                    f"{vis.wetness:.3f}", vis.mpc_mode, pkt["lap"], pkt["car_id"],
+                ])
+                time.sleep(0.012)  # Target ~60 Hz control cadence
+    finally:
+        vis_worker.stop()
+        if tel_obj is None:
+            tel.close()
+        if pit_handover and telemetry_ip:
+            execute_pit_stop(
+                tel_ip=telemetry_ip,
+                laps_left=auto_pit_laps_left,
+                tire_right_taps=pit_tire_taps,
+                change_tires=True,
+                fuel_per_lap=live_fpl,
+                reserve_pct=6.0,
+                save_dir=root,
+                unpause_first=False,
+            )
+        else:
+            print("Pause request", menu_mod.press("options"), flush=True)
+
+    return {"ticks": ticks, "elapsed_s": time.monotonic() - t0, "csv_path": csv_path, "pit_handover": pit_handover}
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("session", type=Path)
+    p.add_argument("--track-map", type=Path, required=True)
+    p.add_argument("--telemetry", type=str, default="192.168.123.8")
+    p.add_argument("--seconds", type=float, default=340.0)
+    p.add_argument("--v-top", type=float, default=315.0)
+    p.add_argument("--grip-scale", type=float, default=0.96)
+    p.add_argument("--brake-scale", type=float, default=0.80)
+    p.add_argument("--steer-scale", type=float, default=1.25)
+    p.add_argument("--tire", choices=("RH", "IM"), default="IM")
+    p.add_argument("--auto-mu", action="store_true")
+    p.add_argument("--one-lap", action="store_true")
+    p.add_argument("--rolling-start", action="store_true")
+    p.add_argument("--auto-strategy", action="store_true")
+    p.add_argument("--fuel-per-lap", type=float, default=28.0)
+    p.add_argument("--total-laps", type=int, default=7)
+    p.add_argument("--pit-in", action="store_true")
+    p.add_argument("--pit-laps-left", type=int, default=3)
+    p.add_argument("--pit-tire-taps", type=int, default=1)
+    p.add_argument("--profile", type=Path, default=None)
+    a = p.parse_args()
+    run_60hz_session(
+        a.session, a.track_map, telemetry_ip=a.telemetry, seconds=a.seconds,
+        v_top=a.v_top, grip_scale=a.grip_scale, brake_scale=a.brake_scale,
+        steer_scale=a.steer_scale, tire=a.tire, auto_mu=a.auto_mu,
+        one_lap=a.one_lap, rolling_start=a.rolling_start,
+        auto_strategy=a.auto_strategy, fuel_per_lap=a.fuel_per_lap,
+        total_laps=a.total_laps, pit_in=a.pit_in, pit_laps_left=a.pit_laps_left,
+        pit_tire_taps=a.pit_tire_taps, profile_path=a.profile,
+    )

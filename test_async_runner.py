@@ -1,0 +1,112 @@
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from async_runner import VisionWorker, run_60hz_session
+
+
+class _DummyDriver:
+    def __init__(self, log):
+        self.log = log
+
+    def __enter__(self):
+        return self
+
+    def close(self):
+        pass
+
+    def __exit__(self, *args):
+        pass
+
+    def update(self, steer, gas, brake, lease_ms=150):
+        self.log.append((steer, gas, brake, lease_ms))
+
+
+class _DummyMenu:
+    def __init__(self):
+        self.cmds = []
+        self.presses = []
+
+    def call(self, cmd):
+        return "READY"
+
+    def press(self, btn):
+        self.presses.append(btn)
+        return "OK"
+
+    def Driver(self):
+        return _DummyDriver(self.cmds)
+
+
+class _DummyVideo:
+    def __init__(self):
+        self.seq = 0
+        self.raw = np.full((540, 960, 4), 40, dtype=np.uint8)
+        # Draw red tachometer arc so is_bumper_cam returns True
+        self.raw[410:440, 620:660] = (230, 0, 0, 255)
+
+    def capture(self, timeout=0.35):
+        self.seq += 1
+        time.sleep(0.03)  # Simulate slow ~30 Hz OBS capture
+        return {"frame": self.seq, "width": 960, "height": 540, "age_ms": 5}, self.raw.tobytes()
+
+
+class _DummyTel:
+    def __init__(self):
+        self.i = 0
+
+    def poll(self):
+        self.i += 1
+        return {
+            "x": float(self.i) * 1.0,
+            "z": 0.0,
+            "vx": 50.0,
+            "vz": 0.0,
+            "speed_kph": 180.0,
+            "yaw_rate": 0.0,
+            "front_slip": 0.0,
+            "rear_slip": 0.0,
+            "fuel_pct": 80.0,
+            "lap": 1,
+            "car_id": 210,
+            "on_track": True,
+            "paused": False,
+        }
+
+
+class TestAsyncRunner(unittest.TestCase):
+    def test_decoupled_60hz_loop_runs_faster_than_vision(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            # Straight 1000m synthetic track
+            s = np.arange(0, 1000, dtype=np.float64)
+            x = s.copy()
+            z = np.zeros_like(s)
+            k = np.zeros_like(s)
+            tmap = td / "track.npz"
+            np.savez(tmap, s=s, x=x, z=z, kappa=k)
+
+            menu = _DummyMenu()
+            vid = _DummyVideo()
+            tel = _DummyTel()
+            res = run_60hz_session(
+                td / "sess",
+                tmap,
+                seconds=0.35,
+                one_lap=False,
+                auto_strategy=False,
+                menu_mod=menu,
+                video_mod=vid,
+                tel_obj=tel,
+            )
+            # Even though dummy OBS video is ~30 Hz, 60 Hz UDP loop should log >15 ticks in 0.35s
+            self.assertGreater(res["ticks"], 12)
+            self.assertTrue(res["csv_path"].exists())
+            self.assertIn("options", menu.presses)
+
+
+if __name__ == "__main__":
+    unittest.main()

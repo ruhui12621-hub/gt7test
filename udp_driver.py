@@ -48,6 +48,9 @@ class UDPTrackDriver:
         brake_scale=1.0,
         steer_scale=1.0,
         mu_map=None,
+        steer_v_knots=None,
+        steer_s_knots=None,
+        speed_caps=None,
     ):
         self.s = np.asarray(s, dtype=np.float64)
         self.x = np.asarray(x, dtype=np.float64)
@@ -59,11 +62,19 @@ class UDPTrackDriver:
         self.grip_scale = float(grip_scale)
         self.brake_scale = float(brake_scale)
         self.steer_scale = float(steer_scale)
+        self.steer_v_knots = None if steer_v_knots is None else np.asarray(steer_v_knots, dtype=np.float64)
+        self.steer_s_knots = None if steer_s_knots is None else np.asarray(steer_s_knots, dtype=np.float64)
+        self.speed_caps = self.SPEED_CAPS if speed_caps is None else tuple(speed_caps)
         self.mu = float(mu)
         self.idx = None
         self.v_opt = None
         self.lap_time_est = 0.0
         self.set_mu(self.mu)
+
+    def _steer_scale_at(self, v_kph):
+        if self.steer_v_knots is not None and self.steer_s_knots is not None:
+            return float(np.interp(max(float(v_kph), 0.0), self.steer_v_knots, self.steer_s_knots))
+        return gt7_steer_scale(v_kph) * self.steer_scale
 
     @classmethod
     def from_npz(cls, npz_path, **kwargs):
@@ -98,10 +109,10 @@ class UDPTrackDriver:
     SPEED_CAPS = ((8850.0, 9300.0, 245.0),)
 
     def _apply_speed_caps(self):
-        if self.v_top_kph <= 265.0:
+        if self.v_top_kph <= 265.0 or not self.speed_caps:
             return
         v = np.asarray(self.v_opt, dtype=np.float64).copy()
-        for s0, s1, cap in self.SPEED_CAPS:
+        for s0, s1, cap in self.speed_caps:
             m = (self.s >= s0) & (self.s <= s1)
             v[m] = np.minimum(v[m], cap)
         ds = np.maximum(np.diff(self.s), 1e-3)
@@ -129,10 +140,25 @@ class UDPTrackDriver:
         self.idx = int(cand[best_k])
         return self.idx, min_d
 
-    def step(self, x, z, vx, vz, v_kph, mu=None, lat_bias_m=0.0):
-        """Compute (steer, gas, brake, info) from live 60 Hz UDP telemetry."""
+    def step(
+        self,
+        x,
+        z,
+        vx,
+        vz,
+        v_kph,
+        mu=None,
+        lat_bias_m=0.0,
+        front_slip=0.0,
+        rear_slip=0.0,
+        yaw_rate=0.0,
+        tire_wear=0.0,
+    ):
+        """Compute (steer, gas, brake, info) from live 60 Hz UDP telemetry with slip stabilization."""
+        # Adaptive tire-wear grip reduction when front/rear tires wear past 55%
         if mu is not None:
-            self.set_mu(mu)
+            wear_factor = 1.0 - 0.22 * max(0.0, float(tire_wear) - 0.55) / 0.45
+            self.set_mu(float(mu) * wear_factor)
         i0, dist_err = self._locate(x, z)
 
         # 1. Stanley + Curvature Feedforward steering (sub-0.5m lateral precision!)
@@ -169,12 +195,20 @@ class UDPTrackDriver:
         v_ms = max(v_kph / 3.6, 5.0)
         delta_ct = float(np.arctan2(3.6 * e_ct, v_ms + 5.0))
 
-        # Exact nonlinear GT7 speed-sensitive steering compensation (50-265 km/h)
-        ff_scale = gt7_steer_scale(v_kph)
-        fb_scale = 54000.0 * (ff_scale / 310275.0) ** 0.55
-        steer_ff = delta_ff * ff_scale * self.steer_scale
+        # Exact nonlinear GT7 speed-sensitive steering compensation (per-car or default)
+        ff_scale_eff = self._steer_scale_at(v_kph)
+        base_ff = gt7_steer_scale(v_kph)
+        fb_scale = 54000.0 * (base_ff / 310275.0) ** 0.55
+        steer_ff = delta_ff * ff_scale_eff
         steer_fb = (1.10 * psi_err + delta_ct) * fb_scale
-        steer = int(np.clip(steer_ff + steer_fb, -31500, 31500))
+
+        # Yaw-rate oversteer damping: if rear is breaking loose (rear_slip > 0.12), damp yaw rate
+        slip_stab = 0.0
+        if rear_slip > 0.12 and v_kph > 60.0 and abs(yaw_rate) > 0.15:
+            # Expected steady-state yaw rate is v_ms * kappa; excess yaw triggers counter-damping
+            yaw_err = yaw_rate - (-v_ms * k_ff)
+            slip_stab = float(np.clip(yaw_err * 9500.0, -9000.0, 9000.0))
+        steer = int(np.clip(steer_ff + steer_fb + slip_stab, -31500, 31500))
 
         # 2. Predictive longitudinal tracking (exact 0.16s latency lookahead, no early braking)
         look_brk = int(np.clip(0.16 * max(v_kph, 30.0) / 3.6, 3, 14))
@@ -185,12 +219,24 @@ class UDPTrackDriver:
         if dv > 1.2:
             gas = 0
             brake = int(np.clip(135.0 + dv * 15.0, 135, 255))
+            # Closed-loop ABS modulation: ease brake slightly if front wheels lock up (>16% slip)
+            if front_slip < -0.16 and v_kph > 55.0:
+                brake = int(max(110, brake * 0.82))
         elif dv > 0.0:
             brake = 0
             gas = int(np.clip(215.0 - dv * 90.0, 90, 255))
         else:
             brake = 0
             gas = 255
+
+        # Closed-loop traction control: modulate throttle on wheelspin (>11% rear or >14% front slip)
+        if gas > 0 and v_kph > 45.0:
+            if rear_slip > 0.11:
+                cut = min(0.55, (rear_slip - 0.11) * 2.5)
+                gas = int(max(85, gas * (1.0 - cut)))
+            elif front_slip > 0.14:
+                cut = min(0.40, (front_slip - 0.14) * 2.0)
+                gas = int(max(110, gas * (1.0 - cut)))
 
         # 3. Low/mid-speed (and wet-track) traction-circle throttle cap under heavy steering lock
         lock_thr = 19000 if self.mu < 0.84 else 26000

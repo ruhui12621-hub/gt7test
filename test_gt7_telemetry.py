@@ -23,6 +23,12 @@ class TestGT7Telemetry(unittest.TestCase):
         struct.pack_into("<f", plain, 0x4C, 50.0)  # 180 kph
         struct.pack_into("<2h", plain, 0x74, 3, 6)
         struct.pack_into("<H", plain, 0x8E, 0x0001)  # on_track=True, paused=False
+        struct.pack_into("<3f", plain, 0x2C, 0.01, -0.35, 0.02)  # yaw_rate=-0.35
+        struct.pack_into("<4f", plain, 0x60, 82.0, 84.0, 79.0, 80.0)
+        # 50 m/s = 180 kph; radius 0.35m -> nominal rps = 142.857; rear wheelspin +15%
+        struct.pack_into("<4f", plain, 0xA4, 142.857, 142.857, 164.286, 164.286)
+        struct.pack_into("<4f", plain, 0xB4, 0.35, 0.35, 0.35, 0.35)
+        struct.pack_into("<i", plain, 0x124, 1949)
         raw = _encrypt_packet(bytes(plain))
         dec = decrypt_packet(raw)
         self.assertIsNotNone(dec)
@@ -34,6 +40,10 @@ class TestGT7Telemetry(unittest.TestCase):
         self.assertEqual(pkt["lap"], 3)
         self.assertTrue(pkt["on_track"])
         self.assertFalse(pkt["paused"])
+        self.assertAlmostEqual(pkt["yaw_rate"], -0.35, places=2)
+        self.assertEqual(pkt["car_id"], 1949)
+        self.assertAlmostEqual(pkt["front_slip"], 0.0, places=2)
+        self.assertAlmostEqual(pkt["rear_slip"], 0.15, places=2)
 
 
 if __name__ == "__main__":

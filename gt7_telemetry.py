@@ -90,18 +90,38 @@ def decrypt_packet(data):
 
 
 def parse_packet(plain):
-    """Parse decrypted 296-byte GT7 telemetry packet into a clean dict."""
+    """Parse decrypted 296-byte GT7 telemetry packet into a clean dict with slip/yaw/car_id."""
     x, y, z = struct.unpack("<3f", plain[0x04:0x10])
     vx, vy, vz = struct.unpack("<3f", plain[0x10:0x1C])
     pitch, yaw, roll = struct.unpack("<3f", plain[0x1C:0x28])
+    ang_vx, ang_vy, ang_vz = struct.unpack("<3f", plain[0x2C:0x38])
     rpm = struct.unpack("<f", plain[0x3C:0x40])[0]
     fuel = struct.unpack("<f", plain[0x44:0x48])[0]
     fuel_cap = struct.unpack("<f", plain[0x48:0x4C])[0]
     speed_ms = struct.unpack("<f", plain[0x4C:0x50])[0]
+    tire_temp = struct.unpack("<4f", plain[0x60:0x70])
     lap, total_laps = struct.unpack("<2h", plain[0x74:0x78])
     best_ms, last_ms = struct.unpack("<2i", plain[0x78:0x80])
     flags = struct.unpack("<H", plain[0x8E:0x90])[0]
+    gear_byte = plain[0x90]
+    gear = gear_byte & 0x0F
     throttle, brake = plain[0x91], plain[0x92]
+    wheel_rps = struct.unpack("<4f", plain[0xA4:0xB4])
+    wheel_rad = struct.unpack("<4f", plain[0xB4:0xC4])
+    car_id = struct.unpack("<i", plain[0x124:0x128])[0]
+
+    speed_kph = speed_ms * 3.6
+    wheel_kph = tuple(abs(w) * r * 3.6 for w, r in zip(wheel_rps, wheel_rad))
+    denom = max(speed_kph, 15.0)
+    if wheel_rad[0] > 0.05 and wheel_rad[2] > 0.05:
+        v_front = 0.5 * (wheel_kph[0] + wheel_kph[1])
+        v_rear = 0.5 * (wheel_kph[2] + wheel_kph[3])
+        front_slip = (v_front - speed_kph) / denom
+        rear_slip = (v_rear - speed_kph) / denom
+    else:
+        front_slip = 0.0
+        rear_slip = 0.0
+
     return {
         "x": x,
         "y": y,
@@ -112,17 +132,28 @@ def parse_packet(plain):
         "pitch": pitch,
         "yaw": yaw,
         "roll": roll,
+        "yaw_rate": ang_vy,
+        "ang_vel": (ang_vx, ang_vy, ang_vz),
         "rpm": rpm,
         "fuel": fuel,
         "fuel_cap": fuel_cap,
         "fuel_pct": (100.0 * fuel / fuel_cap) if fuel_cap > 0 else 0.0,
-        "speed_kph": speed_ms * 3.6,
+        "speed_kph": speed_kph,
+        "tire_temp": tire_temp,
+        "wheel_kph": wheel_kph,
+        "front_slip": front_slip,
+        "rear_slip": rear_slip,
+        "max_slip": max(abs(front_slip), abs(rear_slip)),
+        "gear": gear,
+        "car_id": car_id,
         "lap": lap,
         "total_laps": total_laps,
         "best_ms": best_ms,
         "last_ms": last_ms,
         "on_track": bool(flags & 1),
         "paused": bool(flags & 2),
+        "asm_active": bool(flags & 0x0400),
+        "tcs_active": bool(flags & 0x0800),
         "throttle": throttle,
         "brake": brake,
     }
