@@ -344,6 +344,8 @@ def run_60hz_session(
     last_fm_check_t = -10.0
     last_fm_switch_t = -30.0
     wear_pit_streak = 0
+    tot_laps_cand = None
+    tot_laps_streak = 0
     stuck_since = None
     recover_until = 0.0
     pit_exit_merge_end_s = None
@@ -503,15 +505,24 @@ def run_60hz_session(
 
                     # Dynamic total_laps from live 30-min countdown OCR (auto 6L rain vs 7L dry)
                     if auto_total_laps and vis.rem_time_s >= 0.0:
-                        avg_lap = 310.0 if vis.wetness >= 0.25 else 285.0
+                        avg_lap = 285.0 + 35.0 * min(1.0, vis.wetness / 0.45)
                         new_tot = estimate_total_laps(cur_lap, s_m, vis.rem_time_s, avg_lap_s=avg_lap)
                         if new_tot != eff_total_laps:
-                            eff_total_laps = new_tot
-                            race_plan = plan_race_stints(live_fpl, total_laps=eff_total_laps)
-                            print(
-                                f"AUTO_TOTAL_LAPS={eff_total_laps} rem={vis.rem_time_s:.0f}s -> {race_plan['summary']}",
-                                flush=True,
-                            )
+                            if new_tot == tot_laps_cand:
+                                tot_laps_streak += 1
+                            else:
+                                tot_laps_cand = new_tot
+                                tot_laps_streak = 1
+                            if tot_laps_streak >= 3:
+                                eff_total_laps = new_tot
+                                tot_laps_streak = 0
+                                race_plan = plan_race_stints(live_fpl, total_laps=eff_total_laps)
+                                print(
+                                    f"AUTO_TOTAL_LAPS={eff_total_laps} rem={vis.rem_time_s:.0f}s -> {race_plan['summary']}",
+                                    flush=True,
+                                )
+                        else:
+                            tot_laps_streak = 0
 
                     pit_lap = race_plan["pit_lap"]
                     if pit_lap is not None and cur_lap < pit_lap:
@@ -534,7 +545,9 @@ def run_60hz_session(
                         print(f"AUTO_STRATEGY_TIRE_PIT lap={cur_lap} front_wear={vis.front_wear:.2f}", flush=True)
 
                     tgt_fm, must_pit = recommend_live_fm(pkt["fuel_pct"], s_m, laps_after, live_fpl)
-                    if must_pit and not auto_pit_active:
+                    # Only trigger emergency pit when fuel is genuinely low (< 36% = ~1.25 laps),
+                    # never mid-stint with > 50% fuel from a transient total_laps flip
+                    if must_pit and pkt["fuel_pct"] < 36.0 and not auto_pit_active:
                         auto_pit_active = True
                         auto_pit_laps_left = max(1, eff_total_laps - cur_lap)
                         print(f"AUTO_STRATEGY_EMERGENCY_PIT lap={cur_lap} fuel={pkt['fuel_pct']:.1f}%", flush=True)
