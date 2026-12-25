@@ -335,6 +335,8 @@ def run_60hz_session(
     wear_pit_streak = 0
     stuck_since = None
     recover_until = 0.0
+    pit_exit_merge_end_s = None
+    pit_exit_merge_lap = -1
     pit_state = {}
     ticks = 0
     # Zero-blackout in-drive button pulse queue: list of (button_or_None, remaining_ticks)
@@ -423,6 +425,25 @@ def run_60hz_session(
                 cmd = (s_u, g_u, b_u)
                 s_m = u_info["s_m"]
                 idx = udp_drv.idx or 0
+                # Pit-exit soft merge: when exiting pit lane (s in 350..900m, err > 2.5m),
+                # cap speed at 122..132 km/h for 300m so the car merges smoothly before Dunlop Chicane
+                cur_lap_id = int(pkt.get("lap", 0))
+                if (
+                    pit_exit_merge_lap != cur_lap_id
+                    and 350.0 <= s_m <= 900.0
+                    and u_info["dist_err"] > 2.5
+                    and (t < 1.5 or pkt["speed_kph"] < 140.0)
+                ):
+                    pit_exit_merge_end_s = s_m + 300.0
+                    pit_exit_merge_lap = cur_lap_id
+                    print(f"PIT_EXIT_SOFT_MERGE lap={cur_lap_id} s={s_m:.0f}..{pit_exit_merge_end_s:.0f}m", flush=True)
+                if pit_exit_merge_end_s is not None and s_m < pit_exit_merge_end_s:
+                    if pkt["speed_kph"] > 132.0:
+                        cmd = (cmd[0], 0, 145)
+                    elif pkt["speed_kph"] > 122.0:
+                        cmd = (cmd[0], min(cmd[1], 120), cmd[2])
+                elif pit_exit_merge_end_s is not None and s_m >= pit_exit_merge_end_s:
+                    pit_exit_merge_end_s = None
                 # Auto wall-stuck recovery: if pinned against barrier (v<22, err>4.5m for >=1.5s),
                 # pulse brake/reverse + countersteer for 0.85s to unstick cleanly
                 if not auto_pit_active and t > 5.0:
