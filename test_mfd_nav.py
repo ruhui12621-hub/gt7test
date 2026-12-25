@@ -49,6 +49,12 @@ class TestMfdNav(unittest.TestCase):
 
         self.assertEqual(detect_mfd_page(_blank()), "other")
 
+        # Session Best page: green "Best Lap" box on left + red "+delta" box on right -> must NOT be fuel_map!
+        sb = _blank()
+        sb[485:505, 420:455] = (40, 220, 40)   # green left box
+        sb[470:490, 505:540] = (20, 20, 230)   # red right delta box
+        self.assertEqual(detect_mfd_page(sb), "other")
+
     def test_navigate_to_fuel_map_skips_torque_and_brake(self):
         td = _blank()
         td[430:455, 450:510] = (10, 220, 235)

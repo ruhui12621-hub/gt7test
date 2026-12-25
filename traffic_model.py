@@ -117,18 +117,26 @@ def detect_road_obstacle(frame):
                 cx = (i + j) * 0.5 + 220.0 - 480.0
                 seg_dark = float(col_dark[i:j].mean())
                 seg_tail = float(col_tail[i:j].max())
+                seg_non = float(sm_non[i:j].mean())
                 low_dark = float(dark[20:85, i:j].sum()) / max(w, 1)
-                if abs(cx) <= 145.0 and low_dark >= 3.0 and seg_tail >= 3.0:
-                    # Vertical geometry invariant: on a real car, the under-car shadow sits ON the road
-                    # (dark_y >= 26 -> y >= 291) and BELOW the glowing red taillights (dark_y >= tail_y + 3).
-                    # Rejects horizon red/white guardrail banners (e.g. RMC banners at y=265..285).
+                if abs(cx) <= 145.0 and low_dark >= 3.0:
                     d_rows = np.nonzero(dark[15:85, i:j])[0] + 15
                     t_rows = np.nonzero(tail[5:75, i:j])[0] + 5
-                    if d_rows.size > 0 and t_rows.size > 0:
+                    if seg_tail >= 3.0 and d_rows.size > 0 and t_rows.size > 0:
+                        # Vertical geometry invariant: under-car shadow sits ON the road
+                        # (dark_y >= 26 -> y >= 291) and BELOW the glowing red taillights (dark_y >= tail_y + 3).
                         dark_y = float(d_rows.mean())
                         tail_y = float(t_rows.mean())
                         if dark_y >= 26.0 and dark_y >= tail_y + 3.0:
                             sc = w + 10.0 * seg_tail + 2.0 * seg_dark
+                            if sc > best_sc:
+                                best_sc = sc
+                                best = Car(float(cx), int(round(w * 1.45)))
+                    elif w >= 80 and abs(cx) <= 135.0 and low_dark >= 5.5 and seg_non >= 26.0 and d_rows.size > 0:
+                        # Close-range daylight fallback for non-braking cars with dim taillights
+                        dark_y = float(d_rows.mean())
+                        if dark_y >= 32.0:
+                            sc = w + 2.0 * seg_dark
                             if sc > best_sc:
                                 best_sc = sc
                                 best = Car(float(cx), int(round(w * 1.45)))

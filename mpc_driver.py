@@ -104,7 +104,7 @@ class MPCTrackDriver(UDPTrackDriver):
 
         for k in range(H - 1, -1, -1):
             vk = max(v_seq[k], 6.0)
-            R = self.r_delta * (1.0 + (vk / 24.0) ** 2)
+            R = self.r_delta * (1.0 + (vk / 20.0) ** 2.3)
             a01 = vk * dt
             b1 = -(vk * dt) / L
 
@@ -279,8 +279,11 @@ class MPCTrackDriver(UDPTrackDriver):
         d_ff_0 = float(np.arctan(2.8 * k_seq[0]))
         d_fb_0 = delta_0 - d_ff_0
         steer_ff = float(np.clip(d_ff_0 * ff_scale_eff, -24500.0, 24500.0))
-        # High-speed feedback cap: never slam full lock from a lateral bias step at 200-300 km/h
-        max_fb = float(np.interp(v_kph, [160.0, 230.0, 290.0], [31500.0, 22000.0, 16000.0]))
+        # High-speed feedback cap: never slam full lock from a lateral bias step or braking wobble at 200-300 km/h
+        if abs(k0) < 0.0018:
+            max_fb = float(np.interp(v_kph, [160.0, 230.0, 290.0], [22000.0, 14000.0, 9500.0]))
+        else:
+            max_fb = float(np.interp(v_kph, [160.0, 230.0, 290.0], [31500.0, 22000.0, 16000.0]))
         steer_fb = float(np.clip(d_fb_0 * ff_scale_eff, -max_fb, max_fb))
         steer_raw = steer_ff + steer_fb
 
@@ -291,7 +294,7 @@ class MPCTrackDriver(UDPTrackDriver):
             slip_stab = float(np.clip(yaw_err * 10500.0, -9500.0, 9500.0))
         steer_tgt = float(np.clip(steer_raw + slip_stab, -31500.0, 31500.0))
         # Steering slew-rate limiter damps instant full-opposite-lock tank-slappers
-        max_ds = float(np.interp(v_kph, [60.0, 160.0, 260.0], [14000.0, 9000.0, 5500.0]))
+        max_ds = float(np.interp(v_kph, [60.0, 160.0, 260.0], [12000.0, 7000.0, 4200.0]))
         steer_f = self._prev_steer + float(np.clip(steer_tgt - self._prev_steer, -max_ds, max_ds))
         self._prev_steer = steer_f
         steer = int(round(steer_f))
@@ -324,12 +327,13 @@ class MPCTrackDriver(UDPTrackDriver):
                 brake = int(np.clip(135.0 + dv * 16.0, 135, 255))
             else:
                 brake = int(np.clip(45.0 + (dv - 3.0) * 18.0, 45, 255))
-            # Friction-circle Trail-Braking coupled to MPC delta_0
+            # Friction-circle Trail-Braking coupled to MPC delta_0 — ONLY inside actual corners,
+            # never cut straight-line braking pressure from small steering corrections!
             lat_lim_0 = eff_lat_base + aero_k * v0 * v0
             a_lat_0 = (v0 * v0) * abs(delta_0) / 2.8
             lat_frac = min(0.92, a_lat_0 / lat_lim_0)
             brk_floor = 95 if is_braking_zone else 35
-            if lat_frac > 0.50 and dv < 14.0:
+            if abs(k0) >= 0.0022 and lat_frac > 0.50 and dv < 14.0:
                 brake = int(max(brk_floor, brake * float(np.sqrt(max(0.25, 1.0 - 0.65 * lat_frac * lat_frac)))))
             if front_slip < -0.15 and v_kph > 55.0:
                 brake = int(max(brk_floor, brake * 0.80))

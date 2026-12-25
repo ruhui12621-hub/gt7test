@@ -189,12 +189,16 @@ def apply_clean_sim2real_ilc(session_csv, track_npz, out_npz, bin_m=50.0, mu_min
     k = np.ones(31, dtype=np.float64) / 31.0
     pad = np.concatenate([mu_map[-15:], mu_map, mu_map[:15]])
     mu_map = np.convolve(pad, k, mode="valid")
-    # Preserve Le Mans heavy-braking safety caps (prevents Chicane 2 / Mulsanne / Arnage / Ford overshoots)
+    # Preserve Le Mans heavy-braking & high-speed corner safety caps
     for s0, s1, cap in (
-        (3650, 4150, 0.94),   # Chicane 1 heavy braking
-        (5650, 6080, 0.92),   # Chicane 2 heavy braking + evasion corridor
-        (7500, 8050, 0.86),   # Mulsanne downhill heavy braking
-        (9750, 10150, 0.88),  # Arnage
+        (3650, 4150, 0.88),   # Chicane 1 heavy braking
+        (5650, 6220, 0.85),   # Chicane 2 heavy braking + exit (covers 6050-6200m overshoot)
+        (7500, 8050, 0.85),   # Mulsanne downhill heavy braking
+        (8800, 9280, 0.84),   # Narrow Mulsanne-to-Indianapolis high-speed kink
+        (9300, 9750, 0.84),   # Indianapolis high-speed right + braking into hairpin (dry & wet)
+        (9750, 10150, 0.86),  # Arnage
+        (11150, 11600, 0.86), # Porsche Curves entry heavy braking
+        (11900, 12300, 0.84), # Porsche Curves mid/exit
         (13180, 13480, 0.78), # Ford Chicane 2 sausage curbs
     ):
         if s1 <= n:

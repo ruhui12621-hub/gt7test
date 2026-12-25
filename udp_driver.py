@@ -107,7 +107,7 @@ class UDPTrackDriver:
             a_lat_base=13.8 * eff,
             aero_lat_k=0.0010 * eff,
             a_brk_base=11.4 * eff * self.brake_scale * wet_brk,
-            aero_brk_k=0.0011 * eff * self.brake_scale * wet_brk,
+            aero_brk_k=0.00045 * eff * self.brake_scale * wet_brk,
             a_acc_0=9.5 * min(1.0, eff + 0.15),
             mu_map=self.mu_map,
         )

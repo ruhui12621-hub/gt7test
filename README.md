@@ -39,4 +39,7 @@ python auto_loop.py ..\R34_RUN `
   --base-track track_udp.npz `
   --profile-out profiles\car_new.json `
   --track-out track_udp_car_new_ilc.npz --rounds 12
+
+# 4. Post-Lap Suspicious-Segment Visual + Telemetry Spot-Check (see AGENTS.md for full handoff rules)
+python spot_check.py runs\r2_stage2 --top 1
 ```

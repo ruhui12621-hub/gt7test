@@ -84,6 +84,10 @@ class VisionWorker:
         self._smooth_wet = None
         self._smooth_wear = 0.0
         self._smooth_front_wear = 0.0
+        self._wet_buf = []
+        self._wear_buf = []
+        self._fwear_buf = []
+        self._last_hud_t = None
         self._rem_time_s = -1.0
         self._rem_buf = []
         self._thread = None
@@ -151,14 +155,36 @@ class VisionWorker:
                     room_right_m=room_r,
                 )
 
+            hud_dt = 0.07 if self._last_hud_t is None else float(np.clip(t - self._last_hud_t, 0.01, 0.5))
+            self._last_hud_t = t
+
+            # Rolling median (45 frames ~3s) + physical rate clamp: rejects transient blue Le Mans curbs
+            # passing behind the transparent wetness bar (which caused 0.00 -> 0.48 dry-track false spikes).
             w_raw = wetness(im)
             if w_raw is not None:
-                self._smooth_wet = (
-                    w_raw if self._smooth_wet is None else 0.75 * self._smooth_wet + 0.25 * w_raw
-                )
+                self._wet_buf.append(float(w_raw))
+                if len(self._wet_buf) > 45:
+                    self._wet_buf.pop(0)
+                w_med = float(np.median(self._wet_buf))
+                if self._smooth_wet is None:
+                    self._smooth_wet = w_med
+                else:
+                    max_dw = 0.04 * hud_dt
+                    self._smooth_wet = float(np.clip(w_med, self._smooth_wet - max_dw, self._smooth_wet + max_dw))
+
+            # Rolling median (45 frames ~3s) + physical rate clamp: rejects red braking-zone road stripes
+            # passing behind the transparent tire bars (which caused 0.23 -> 0.76 transient spikes).
             wear = detect_tire_wear(im)
-            self._smooth_wear = 0.82 * self._smooth_wear + 0.18 * float(wear["max"])
-            self._smooth_front_wear = 0.82 * self._smooth_front_wear + 0.18 * float(wear["front_max"])
+            self._wear_buf.append(float(wear["max"]))
+            self._fwear_buf.append(float(wear["front_max"]))
+            if len(self._wear_buf) > 45:
+                self._wear_buf.pop(0)
+                self._fwear_buf.pop(0)
+            wear_med = float(np.median(self._wear_buf))
+            fwear_med = float(np.median(self._fwear_buf))
+            max_tw = 0.025 * hud_dt
+            self._smooth_wear = float(np.clip(wear_med, self._smooth_wear - max_tw, self._smooth_wear + max_tw))
+            self._smooth_front_wear = float(np.clip(fwear_med, self._smooth_front_wear - max_tw, self._smooth_front_wear + max_tw))
             pit_mod = pit_autodrive_active(im)
             bcam = is_bumper_cam(im)
             mfd = detect_mfd_page(im)
@@ -336,7 +362,10 @@ def run_60hz_session(
     live_fpl = float(fuel_per_lap)
     current_fm = 1
     on_fuel_page = False
-    cam_checked = False
+    on_track_t0 = None
+    cam_bad_since = None
+    last_cam_tap_t = -10.0
+    cam_r1_tries = 0
     grid_wait = None
     start_lap = None
     start_fuel_pct = None
@@ -384,37 +413,53 @@ def run_60hz_session(
                     time.sleep(0.01)
                     next_tick = time.monotonic()
                     continue
+                if on_track_t0 is None:
+                    on_track_t0 = t
+                on_track_elapsed = t - on_track_t0
 
                 vis = vis_worker.snapshot()
                 # Rolling start handover: wait until car is moving > 45 kph and past intro
-                if rolling_start and t < 1.2:
+                if rolling_start and on_track_elapsed < 1.2:
                     driver.update(0, 212, 0, lease_ms=150)
                     time.sleep(0.012)
                     continue
 
-                # Auto Bumper Cam check once live vision frame arrives (zero-blackout when supported).
-                # Delay to t>=5.0s on rolling starts so GT7 finishes its intro chase-cam transition first!
-                cam_wait_s = 5.0 if rolling_start else 1.5
-                if not cam_checked and vis.frame_seq > 0 and t >= cam_wait_s:
-                    if not vis.bumper_cam:
-                        if drive_btn_ok:
-                            if not btn_queue:
-                                btn_queue.extend([("r1", 5), (None, 18)])
-                        else:
-                            driver.close()
-                            ok_cam, n_sw, _ = ensure_bumper_cam(
-                                lambda: capture_obs_frame(video_mod), menu_mod.press, max_switches=4, settle_s=0.35
-                            )
-                            driver.__enter__()
-                            print(f"auto_camera_switch ok={ok_cam} switches={n_sw}", flush=True)
-                            cam_checked = True
+                # Continuous self-healing Bumper Cam guard (never locks prematurely, never fires during fade-in):
+                # Wait until on_track_elapsed >= 6.0s (rolling) / 2.0s (resume), require 1.5s continuous non-bumper,
+                # and space R1 taps by >= 1.2s so GT7 + 15 Hz VisionWorker settle before re-evaluating.
+                cam_wait_s = 6.0 if rolling_start else 2.0
+                if vis.frame_seq > 0 and on_track_elapsed >= cam_wait_s and not auto_pit_active:
+                    if vis.bumper_cam:
+                        cam_bad_since = None
+                        cam_r1_tries = 0
                     else:
-                        cam_checked = True
+                        if cam_bad_since is None:
+                            cam_bad_since = t
+                        elif (t - cam_bad_since) >= 1.5 and (t - last_cam_tap_t) >= 1.2:
+                            if drive_btn_ok and cam_r1_tries < 6:
+                                if not btn_queue:
+                                    btn_queue.extend([("r1", 5), (None, 55)])
+                                    cam_r1_tries += 1
+                                    last_cam_tap_t = t
+                                    print(f"AUTO_CAM_R1_TAP try={cam_r1_tries} t={t:.1f}s", flush=True)
+                            elif (t - last_cam_tap_t) >= 5.0:
+                                driver.close()
+                                ok_cam, n_sw, _ = ensure_bumper_cam(
+                                    lambda: capture_obs_frame(video_mod), menu_mod.press, max_switches=4, settle_s=0.40
+                                )
+                                driver.__enter__()
+                                last_cam_tap_t = t
+                                cam_r1_tries = 0
+                                print(f"auto_camera_switch ok={ok_cam} switches={n_sw}", flush=True)
 
                 live_mu = wet_mu(tire, vis.wetness) if auto_mu else 1.0
+                # Gate TrafficMPC when not in Bumper Cam (prevents Cockpit A-pillar/wheel false evasive swerves)
+                raw_lat_bias = vis.lat_bias_m if vis.bumper_cam else 0.0
+                raw_gas_cap = vis.gas_cap if vis.bumper_cam else 255
+                raw_brk_min = vis.brake_min if vis.bumper_cam else 0
                 # Under heavy braking (last_brake >= 150), bound evasion bias to <= 1.1m so the car
                 # brakes straight and never swerves off the track edge into guardrails
-                eff_lat_bias = float(np.clip(vis.lat_bias_m, -1.1, 1.1)) if cmd[2] >= 150 else vis.lat_bias_m
+                eff_lat_bias = float(np.clip(raw_lat_bias, -1.1, 1.1)) if cmd[2] >= 150 else raw_lat_bias
                 s_u, g_u, b_u, u_info = udp_drv.step(
                     pkt["x"],
                     pkt["z"],
@@ -428,9 +473,9 @@ def run_60hz_session(
                     yaw_rate=pkt["yaw_rate"],
                     tire_wear=vis.tire_wear,
                 )
-                g_u = min(g_u, vis.gas_cap)
-                if vis.brake_min > b_u:
-                    b_u = vis.brake_min
+                g_u = min(g_u, raw_gas_cap)
+                if raw_brk_min > b_u:
+                    b_u = raw_brk_min
                     g_u = 0
 
                 if auto_mu:
@@ -548,8 +593,8 @@ def run_60hz_session(
                     # Allow up to FM4 with zero-blackout drive+button to unlock true 1-stop (3L+4L) + lower tire wear
                     tgt_fm = min(int(tgt_fm), 4)
                     # Only trigger emergency pit when fuel is genuinely low (< 36% = ~1.25 laps),
-                    # never mid-stint with > 50% fuel from a transient total_laps flip
-                    if must_pit and pkt["fuel_pct"] < 36.0 and not auto_pit_active:
+                    # never mid-stint with > 50% fuel and never on the final lap (cur_lap >= eff_total_laps)
+                    if must_pit and pkt["fuel_pct"] < 36.0 and cur_lap < eff_total_laps and not auto_pit_active:
                         auto_pit_active = True
                         auto_pit_laps_left = max(1, eff_total_laps - cur_lap)
                         print(f"AUTO_STRATEGY_EMERGENCY_PIT lap={cur_lap} fuel={pkt['fuel_pct']:.1f}%", flush=True)
@@ -658,9 +703,9 @@ def run_60hz_session(
         if tel_obj is None:
             tel.close()
         if pit_handover and telemetry_ip:
-            # Fill full tank (laps_left >= 4) at mid-race pit stop (+2.5s) to guarantee a true 1-stop
-            # whether the 30-min clock finishes at 6 laps or 7 laps!
-            pit_laps_fill = max(4, auto_pit_laps_left)
+            # Fill full tank (laps_left >= 4) at mid-race pit stop (lap <= 3) to guarantee a true 1-stop,
+            # but on late-race emergency pits only fill the exact remaining laps!
+            pit_laps_fill = max(4, auto_pit_laps_left) if (start_lap or 1) <= 3 else max(1, auto_pit_laps_left)
             execute_pit_stop(
                 tel_ip=telemetry_ip,
                 laps_left=pit_laps_fill,

@@ -124,15 +124,23 @@ def detect_mfd_page(im):
     mfd = im[415:520, 415:545]
     hsv = cv2.cvtColor(mfd, cv2.COLOR_BGR2HSV)
 
-    red = int((((hsv[:, :, 0] < 12) | (hsv[:, :, 0] > 168)) & (hsv[:, :, 1] > 110) & (hsv[:, :, 2] > 70)).sum())
-    yellow = int(((hsv[:, :, 0] >= 15) & (hsv[:, :, 0] <= 38) & (hsv[:, :, 1] > 100) & (hsv[:, :, 2] > 90)).sum())
-    green = int(((hsv[:, :, 0] >= 40) & (hsv[:, :, 0] <= 88) & (hsv[:, :, 1] > 80) & (hsv[:, :, 2] > 70)).sum())
-    blue = int(((hsv[:, :, 0] >= 95) & (hsv[:, :, 0] <= 135) & (hsv[:, :, 1] > 90) & (hsv[:, :, 2] > 80)).sum())
+    red_m = ((hsv[:, :, 0] < 12) | (hsv[:, :, 0] > 168)) & (hsv[:, :, 1] > 110) & (hsv[:, :, 2] > 70)
+    yellow_m = (hsv[:, :, 0] >= 15) & (hsv[:, :, 0] <= 38) & (hsv[:, :, 1] > 100) & (hsv[:, :, 2] > 90)
+    green_m = (hsv[:, :, 0] >= 40) & (hsv[:, :, 0] <= 88) & (hsv[:, :, 1] > 80) & (hsv[:, :, 2] > 70)
+    blue_m = (hsv[:, :, 0] >= 95) & (hsv[:, :, 0] <= 135) & (hsv[:, :, 1] > 90) & (hsv[:, :, 2] > 80)
 
-    # Lap Times page has blue/green/red sector delta boxes; Fuel Map has NO blue
-    # and concentrates green+red in the vertical bar (no horizontal blue delta bar)
+    red = int(red_m.sum())
+    yellow = int(yellow_m.sum())
+    green = int(green_m.sum())
+    blue = int(blue_m.sum())
+
+    # Lap Times / Session Best page has green Best-Lap label on the LEFT and red +delta on the RIGHT
+    # (horizontal separation > 45 px); Fuel Map has green+red/yellow vertically aligned in ONE column (<= 28 px).
     if green >= 35 and (red >= 20 or yellow >= 20) and blue < 15:
-        return "fuel_map"
+        gx = float(np.where(green_m)[1].mean())
+        ry_x = float(np.where(red_m | yellow_m)[1].mean())
+        if abs(gx - ry_x) <= 28.0:
+            return "fuel_map"
     # Torque Distribution has a prominent yellow semicircular arc and no green
     if yellow >= 120 and green < 25:
         return "torque_dist"
