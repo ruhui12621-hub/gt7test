@@ -181,24 +181,29 @@ class TrafficMPC:
                 clr_l = corridor_clearance(frame, -1)
                 clr_r = corridor_clearance(frame, +1)
 
-                # Score left (-1) vs right (+1): asphalt clearance + rival offset + corner outer line
+                # Score left (-1) vs right (+1): asphalt clearance + STRONG opposite-rival priority + corner outer line
                 # On straights/grid launch (white start-box lines), 0.58 avoids unnecessary 'blocked' slams
                 min_clr = 0.58 if abs(kappa_cur) < 0.002 else 0.70
                 def _score(side, clr):
                     if clr < min_clr:
                         return -1.0
                     s = clr
-                    # Prefer side opposite rival
-                    if (side == 1 and car.x <= 10) or (side == -1 and car.x >= -10):
+                    # Strong priority to pass on the side OPPOSITE the rival (never dive into a car's bumper
+                    # just for corner outer-line or hysteresis bonus!)
+                    if (side == 1 and car.x <= -15) or (side == -1 and car.x >= 15):
+                        s += 0.65
+                    elif (side == 1 and car.x <= 10) or (side == -1 and car.x >= -10):
                         s += 0.28
+                    elif (side == -1 and car.x < -25) or (side == 1 and car.x > 25):
+                        s -= 0.50
                     # Upcoming corner outer-line bonus: right turn (kappa_ahead > 0) -> outside is LEFT (-1)
                     if kappa_ahead > 0.0025 and side == -1:
                         s += 0.18
                     elif kappa_ahead < -0.0025 and side == 1:
                         s += 0.18
-                    # Hysteresis to avoid oscillating between sides
-                    if self.evade_side == side:
-                        s += 0.15
+                    # Gentle hysteresis only when rival is not occupying this side
+                    if self.evade_side == side and not ((side == -1 and car.x < -20) or (side == 1 and car.x > 20)):
+                        s += 0.10
                     return s
 
                 sc_l = _score(-1, clr_l)
@@ -219,12 +224,12 @@ class TrafficMPC:
                     tgt = best_side * mag
                     ramp = 12.0 if high_speed else 8.5
                     self.evade_m += float(np.clip(tgt - self.evade_m, -ramp * dt, ramp * dt))
-                    # Point-blank rear-end protection: if car is still dead ahead before lateral shift completes
-                    if abs(car.x) < 75:
-                        if car.width >= 220 or (high_speed and car.width >= 190):
+                    # Point-blank rear-end protection: if car is still overlapping ahead before lateral shift completes
+                    if abs(car.x) < 105:
+                        if car.width >= 200 or (high_speed and car.width >= 185):
                             gas_cap = 0
                             brake_min = 190
-                        elif car.width >= 185 or (high_speed and car.width >= 155):
+                        elif car.width >= 170 or (high_speed and car.width >= 150):
                             gas_cap = 110
                     return self.evade_m, gas_cap, brake_min, self.mode
                 else:

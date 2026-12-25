@@ -63,6 +63,20 @@ class TrafficModelTest(unittest.TestCase):
         self.assertEqual(gas, 0)
         self.assertGreaterEqual(brk, 200)
 
+    def test_mpc_never_dives_into_left_rival_for_outer_line_bonus(self):
+        mpc = TrafficMPC(detector=None)
+        mpc.evade_side = -1  # Previously evading left (hysteresis active)
+        im = _asphalt_frame()
+        # Rival clearly on the LEFT (x=-60) approaching a RIGHT turn (kappa_ahead > 0):
+        # MUST switch to RIGHT (+1) open track instead of ramming left rival!
+        mpc.step(0.0, im, v_kph=165.0, kappa_cur=0.001, kappa_ahead=0.006, fallback_car=Car(-60.0, 170))
+        lat, gas, brk, mode = mpc.step(
+            0.05, im, v_kph=165.0, kappa_cur=0.001, kappa_ahead=0.006, fallback_car=Car(-60.0, 170)
+        )
+        self.assertEqual(mode, "pass_fast")
+        self.assertGreater(lat, 0.2)
+        self.assertEqual(mpc.evade_side, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
