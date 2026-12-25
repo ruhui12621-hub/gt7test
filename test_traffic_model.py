@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 import torch
 
-from traffic_model import Car, TrafficMPC, TrafficNet, corridor_clearance, preprocess_frame
+from traffic_model import Car, TrafficMPC, TrafficNet, corridor_clearance, detect_road_obstacle, preprocess_frame
 
 
 def _asphalt_frame():
@@ -76,6 +76,18 @@ class TrafficModelTest(unittest.TestCase):
         self.assertEqual(mode, "pass_fast")
         self.assertGreater(lat, 0.2)
         self.assertEqual(mpc.evade_side, 1)
+
+    def test_detect_road_obstacle_catches_shadow_and_taillights(self):
+        im = _asphalt_frame()
+        self.assertIsNone(detect_road_obstacle(im))
+        # Draw a rival car centered at x=+50 (col 530, width 60): dark underbody shadow + red taillights
+        im[295:325, 500:560] = (12, 12, 12)
+        im[282:295, 505:520] = (10, 15, 210)
+        im[282:295, 540:555] = (10, 15, 210)
+        car = detect_road_obstacle(im)
+        self.assertIsNotNone(car)
+        self.assertGreater(car.x, 20.0)
+        self.assertGreaterEqual(car.width, 60)
 
 
 if __name__ == "__main__":
