@@ -44,6 +44,7 @@ class MPCTrackDriver(UDPTrackDriver):
         self.acc_v_knots = None if acc_v_knots is None else np.asarray(acc_v_knots, dtype=np.float64)
         self.acc_a_knots = None if acc_a_knots is None else np.asarray(acc_a_knots, dtype=np.float64)
         self._prev_delta = 0.0
+        self._prev_steer = 0.0
         self._grip_hat = 1.0  # Real-time online grip estimator from yaw_rate vs commanded delta
         super().__init__(*args, **kwargs)
 
@@ -252,7 +253,9 @@ class MPCTrackDriver(UDPTrackDriver):
         d_ff_0 = float(np.arctan(2.8 * k_seq[0]))
         d_fb_0 = delta_0 - d_ff_0
         steer_ff = float(np.clip(d_ff_0 * ff_scale_eff, -24500.0, 24500.0))
-        steer_fb = d_fb_0 * ff_scale_eff
+        # High-speed feedback cap: never slam full lock from a lateral bias step at 200-300 km/h
+        max_fb = float(np.interp(v_kph, [160.0, 230.0, 290.0], [31500.0, 22000.0, 16000.0]))
+        steer_fb = float(np.clip(d_fb_0 * ff_scale_eff, -max_fb, max_fb))
         steer_raw = steer_ff + steer_fb
 
         # Yaw-rate oversteer damping (active when rear breaks loose > 10% slip)
@@ -260,7 +263,12 @@ class MPCTrackDriver(UDPTrackDriver):
         if rear_slip > 0.10 and v_kph > 55.0 and abs(yaw_rate) > 0.12:
             yaw_err = yaw_rate - (-v0 * k_seq[0])
             slip_stab = float(np.clip(yaw_err * 10500.0, -9500.0, 9500.0))
-        steer = int(np.clip(steer_raw + slip_stab, -31500, 31500))
+        steer_tgt = float(np.clip(steer_raw + slip_stab, -31500.0, 31500.0))
+        # Steering slew-rate limiter damps instant full-opposite-lock tank-slappers
+        max_ds = float(np.interp(v_kph, [60.0, 160.0, 260.0], [14000.0, 9000.0, 5500.0]))
+        steer_f = self._prev_steer + float(np.clip(steer_tgt - self._prev_steer, -max_ds, max_ds))
+        self._prev_steer = steer_f
+        steer = int(round(steer_f))
 
         # Joint longitudinal command from horizon minimum-time & friction-circle Trail-Braking
         look_brk = int(np.clip(self.latency_s * max(v_kph, 30.0) / 3.6, 3, 16))

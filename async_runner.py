@@ -338,6 +338,7 @@ def run_60hz_session(
     pit_exit_merge_end_s = None
     pit_exit_merge_lap = -1
     pit_state = {}
+    cmd = (0, 0, 0)
     ticks = 0
     # Zero-blackout in-drive button pulse queue: list of (button_or_None, remaining_ticks)
     btn_queue = []
@@ -398,6 +399,9 @@ def run_60hz_session(
                         cam_checked = True
 
                 live_mu = wet_mu(tire, vis.wetness) if auto_mu else 1.0
+                # Under heavy braking (last_brake >= 150), bound evasion bias to <= 1.1m so the car
+                # brakes straight and never swerves off the track edge into guardrails
+                eff_lat_bias = float(np.clip(vis.lat_bias_m, -1.1, 1.1)) if cmd[2] >= 150 else vis.lat_bias_m
                 s_u, g_u, b_u, u_info = udp_drv.step(
                     pkt["x"],
                     pkt["z"],
@@ -405,7 +409,7 @@ def run_60hz_session(
                     pkt["vz"],
                     pkt["speed_kph"],
                     mu=live_mu,
-                    lat_bias_m=vis.lat_bias_m,
+                    lat_bias_m=eff_lat_bias,
                     front_slip=pkt["front_slip"],
                     rear_slip=pkt["rear_slip"],
                     yaw_rate=pkt["yaw_rate"],

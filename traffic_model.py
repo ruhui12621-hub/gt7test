@@ -278,12 +278,12 @@ class TrafficMPC:
                 if best_side != 0:
                     self.evade_side = best_side
                     self.mode = "pass_fast"
-                    # Track-bounded lateral offset: wider & faster pop-out on high-speed straights,
-                    # tighter in fast corners so evasion never pushes the car off-track
-                    max_lat = (3.0 if high_speed else 2.4) if abs(kappa_cur) < 0.002 else 1.45
-                    mag = min(max_lat, float(np.interp(car.width, [70, 140, 210], [2.0, 2.5, max_lat])))
+                    # Track-bounded smooth lateral offset: wide enough to clear a 1.9m car,
+                    # bounded so it never throws the car off track edges or causes high-speed tank-slappers
+                    max_lat = 2.1 if abs(kappa_cur) < 0.002 else 1.35
+                    mag = min(max_lat, float(np.interp(car.width, [55, 130, 200], [1.45, 1.85, max_lat])))
                     tgt = best_side * mag
-                    ramp = 12.0 if high_speed else 8.5
+                    ramp = 3.2 if abs(kappa_cur) < 0.002 else 2.2
                     self.evade_m += float(np.clip(tgt - self.evade_m, -ramp * dt, ramp * dt))
                     # Point-blank rear-end protection: if car is still overlapping ahead before lateral shift completes
                     if abs(car.x) < 105:
