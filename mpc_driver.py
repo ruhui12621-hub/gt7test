@@ -228,9 +228,13 @@ class MPCTrackDriver(UDPTrackDriver):
             elif can_pass_r:
                 chosen_side = +1
 
-        # Target passing offset inside the safe corridor (cap corner deviation <= 2.1m so we never drift 4m wide!)
+        # Target passing offset inside the safe corridor:
+        # Under heavy braking (v_ref dropping > 8 m/s across horizon), cap lateral deviation to <= 1.05m
+        # and slow lateral ramp so the car brakes straight and never swerves 2.6m off-line!
         k_max = float(np.max(np.abs(self.kappa[idx_seq])))
-        max_dev = 2.4 if k_max < 0.0022 else 1.85
+        v_drop_ahd = v0 - float(self.v_opt[int(idx_seq[-1])]) / 3.6
+        in_heavy_brake = v_drop_ahd > 8.0
+        max_dev = 1.05 if in_heavy_brake else (2.4 if k_max < 0.0022 else 1.85)
         y_pass_tgt = 0.0
         if chosen_side == -1:
             y_pass_tgt = float(np.clip(y_obs_rel - w_clear, max(y_min_trk, -max_dev), min(y_max_trk, max_dev)))
@@ -238,7 +242,7 @@ class MPCTrackDriver(UDPTrackDriver):
             y_pass_tgt = float(np.clip(y_obs_rel + w_clear, max(y_min_trk, -max_dev), min(y_max_trk, max_dev)))
 
         # Check if ego can physically clear rival laterally before longitudinal contact
-        lat_rate = 3.2 if k_max < 0.0022 else 2.0
+        lat_rate = 1.5 if in_heavy_brake else (3.2 if k_max < 0.0022 else 2.0)
         lat_needed = max(0.0, abs(y_pass_tgt - y_car_rel)) if chosen_side != 0 else 9.9
         v_closing = max(0.0, v0 - v_obs0)
 
