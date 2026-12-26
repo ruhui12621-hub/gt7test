@@ -673,6 +673,8 @@ def run_60hz_session(
     ilc_lap_t0 = None
     ilc_prev_s = None
     ilc_last_reset_t = -10.0
+    ilc_reset_streak = 0
+    ilc_reset_s = None
     ilc_history = []
     t0 = time.monotonic()
     dt_target = 1.0 / 60.0
@@ -1019,6 +1021,17 @@ def run_60hz_session(
                             ds_back = ilc_prev_s - float(s_m)
                             if 20.0 <= ds_back <= 500.0 and (t - ilc_last_reset_t) >= 4.0:
                                 ilc_last_reset_t = t
+                                if ilc_reset_s is not None and abs(ilc_prev_s - ilc_reset_s) <= 80.0:
+                                    ilc_reset_streak += 1
+                                else:
+                                    ilc_reset_s = ilc_prev_s
+                                    ilc_reset_streak = 1
+                                if ilc_reset_streak >= 3:
+                                    print(
+                                        f"AUTO_ILC_RESET_LOOP_STOP t={t:.1f}s s={ilc_prev_s:.0f}m streak={ilc_reset_streak}",
+                                        flush=True,
+                                    )
+                                    break
                                 mu_fix = (
                                     np.ones_like(udp_drv.s, dtype=np.float64)
                                     if udp_drv.mu_map is None
