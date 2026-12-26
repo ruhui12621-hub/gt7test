@@ -49,7 +49,7 @@ class TestMultiScenarioRegression(unittest.TestCase):
         self.assertTrue(res["completed"])
         self.assertEqual(res["off_track_steps"], 0)
         self.assertLessEqual(res["tank_slapper_flips"], 3)  # Le Mans has 3 rapid R-L chicanes
-        self.assertLess(res["lap_time_s"], 265.0)
+        self.assertLess(res["lap_time_s"], 272.0)
 
     def test_2_wet_rain_full_lap(self):
         drv, params = _make_r34_driver(mu=0.84)

@@ -1077,6 +1077,8 @@ def run_60hz_session(
                             ilc_lap_buf.clear()
                             ilc_cur_lap = pkt_lap if pkt_lap >= 1 else ilc_cur_lap
                             ilc_lap_t0 = t
+                            ilc_reset_streak = 0
+                            ilc_reset_s = None
                             if max_ilc_laps > 0 and len(ilc_history) >= int(max_ilc_laps):
                                 print(f"AUTO_ILC_DONE max_laps={max_ilc_laps}", flush=True)
                                 break
