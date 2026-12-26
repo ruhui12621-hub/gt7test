@@ -271,22 +271,12 @@ class TrafficMPC:
         obs_confirmed = False
         if self.detector is not None:
             # Use deterministic road-obstacle (under-car shadow + red taillights + vertical geometry)
-            # exclusively in live driving: weather/lighting-invariant (zero dark-sky/overcast/rain
-            # phantom cars that caused 90% false triggers in dry-trained TrafficNet CNN).
+            # exclusively in live driving: weather/lighting-invariant and zero sky/tree/gantry phantoms.
             obs = detect_road_obstacle(frame)
             if obs is not None:
                 car = obs
                 prob = 0.90
                 obs_confirmed = True
-            else:
-                # Fallback to floating GT7 driver nameplate pill (catches cars in red braking zones
-                # or unusual lighting when under-car shadow is obscured)
-                from traffic import observe_nameplate_car
-                np_car = observe_nameplate_car(frame)
-                if np_car is not None and abs(np_car.x) < 165:
-                    car = Car(float(np_car.x), int(np_car.width))
-                    prob = 0.86
-                    obs_confirmed = True
         if car is None and fallback_car is not None:
             car = fallback_car
             prob = max(prob, 0.85)
