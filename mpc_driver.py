@@ -509,7 +509,9 @@ class MPCTrackDriver(UDPTrackDriver):
         v_40m_opt = float(self.v_opt[(i0 + 40) % self.n])
         is_braking_zone = ((v_now_opt - v_tgt_kph) >= 2.5) or ((v_now_opt - v_40m_opt) >= 12.0)
         if v_lim_seq[0] < v_ref_seq[0] * 0.99:
-            v_tgt_kph = min(v_tgt_kph, float(v_lim_seq[0]) * 3.6)
+            # Never stab brakes mid-apex when already slower than v_opt and cleanly on-line
+            if not (v_kph < v_now_opt - 1.5 and v_kph < 115.0 and dist_err < 1.8):
+                v_tgt_kph = min(v_tgt_kph, float(v_lim_seq[0]) * 3.6)
         if v_obs_cap is not None:
             v_obs_near = float(np.min(v_obs_cap[:3]))
             if np.isfinite(v_obs_near):
@@ -532,9 +534,9 @@ class MPCTrackDriver(UDPTrackDriver):
             gas = 0
             if is_braking_zone:
                 if abs(k0) < 0.0022:
-                    brake = int(np.clip(160.0 + dv * 22.0, 160, 255))
+                    brake = int(np.clip(205.0 + dv * 28.0, 205, 255))
                 else:
-                    brake = int(np.clip(135.0 + dv * 16.0, 135, 255))
+                    brake = int(np.clip(145.0 + dv * 18.0, 145, 255))
             else:
                 brake = int(np.clip(45.0 + (dv - 3.0) * 18.0, 45, 255))
             # Friction-circle Trail-Braking coupled to MPC delta_0 — ONLY inside actual corners,
@@ -556,13 +558,13 @@ class MPCTrackDriver(UDPTrackDriver):
                 gas = 0
                 self._slip_int = min(0.60, self._slip_int + 0.08)
             else:
-                target_slip = 0.045 if self.mu < 0.84 else 0.060
+                target_slip = 0.055 if self.mu < 0.84 else 0.095
                 slip_err = max(0.0, float(rear_slip) - target_slip)
                 if slip_err > 0.0:
-                    self._slip_int = min(0.55, self._slip_int + slip_err * 0.40)
+                    self._slip_int = min(0.55, self._slip_int + slip_err * 0.35)
                 else:
-                    self._slip_int = max(0.0, self._slip_int - 0.04)
-                cut = min(0.85, slip_err * 3.5 + self._slip_int + 0.55 * spin_severity)
+                    self._slip_int = max(0.0, self._slip_int - 0.08)
+                cut = min(0.85, slip_err * 2.4 + self._slip_int + 0.55 * spin_severity)
                 if front_slip > 0.12:
                     cut = max(cut, min(0.50, (front_slip - 0.12) * 2.4))
                 if cut > 0.02:

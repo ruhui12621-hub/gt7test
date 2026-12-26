@@ -17,11 +17,11 @@ from udp_driver import UDPTrackDriver
 from udp_track import compute_slope_from_elevation
 from vehicle_id import load_session_telemetry
 
-# Hard Le Mans safety caps (never exceeded by automated ILC)
+# Hard Le Mans safety caps (never exceeded by automated ILC; 3D slope now handles downhill grade)
 HARD_MU_CAPS = (
-    (7500.0, 8050.0, 0.85),   # Mulsanne downhill heavy braking
-    (9750.0, 10150.0, 0.86),  # Arnage
-    (12100.0, 12500.0, 0.84), # Maison Blanche
+    (7500.0, 8050.0, 0.94),   # Mulsanne downhill heavy braking
+    (9750.0, 10150.0, 0.95),  # Arnage
+    (12100.0, 12500.0, 0.93), # Maison Blanche
     (13180.0, 13480.0, 0.72), # Ford Chicane 2 red sausage curbs
 )
 
@@ -34,7 +34,7 @@ def ilc_update_from_samples(
     gain_up=0.025,
     gain_dn=0.045,
     mu_min=0.35,
-    mu_max=1.14,
+    mu_max=1.24,
     y_old=None,
     slope_old=None,
 ):
@@ -145,7 +145,7 @@ def ilc_update_track_map(
     gain_up=0.025,
     gain_dn=0.045,
     mu_min=0.35,
-    mu_max=1.14,
+    mu_max=1.24,
 ):
     """Update mu_map(s) from one completed lap and return summary stats."""
     d = dict(np.load(track_npz))
