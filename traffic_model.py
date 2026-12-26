@@ -439,12 +439,15 @@ class TrafficMPC:
                             brake_min = max(brake_min, 150)
                         elif car.width >= 140:
                             gas_cap = min(gas_cap, 125)
-                    # Point-blank rear-end protection: if car is still overlapping ahead before lateral shift completes
+                    # Point-blank rear-end protection: ONLY brake in pass_fast when genuinely closing fast
+                    # (dw_dt > 20 px/s or TTC < 0.8s) or at literal bumper contact (w >= 245);
+                    # never slam brake=200 behind an accelerating car while pulling out to pass!
+                    closing_fast = (self.dw_dt > 20.0) or (self.last_ttc < 0.85)
                     if abs(car.x) < 110:
-                        if car.width >= 195 or (high_speed and car.width >= 165):
+                        if car.width >= 245 or (closing_fast and (car.width >= 195 or (high_speed and car.width >= 165))):
                             gas_cap = 0
                             brake_min = max(brake_min, 200)
-                        elif car.width >= 165 or (high_speed and car.width >= 135):
+                        elif closing_fast and (car.width >= 165 or (high_speed and car.width >= 135)):
                             gas_cap = min(gas_cap, 110)
                     return self.evade_m, gas_cap, brake_min, self.mode
                 else:
