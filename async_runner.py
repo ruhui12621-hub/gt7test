@@ -671,6 +671,8 @@ def run_60hz_session(
     ilc_lap_buf = []
     ilc_cur_lap = None
     ilc_lap_t0 = None
+    ilc_prev_s = None
+    ilc_last_reset_t = -10.0
     ilc_history = []
     t0 = time.monotonic()
     dt_target = 1.0 / 60.0
@@ -1003,63 +1005,93 @@ def run_60hz_session(
                             best_cand = None
                             overtaken_since = None
 
-                    # Unattended Time-Trial Auto-ILC lap-to-lap hot-reload loop
+                    # Unattended Time-Trial Auto-ILC lap-to-lap hot-reload loop + reset self-healing
                     if auto_ilc_loop and not auto_pit_active:
                         pkt_lap = int(pkt.get("lap", 0))
+                        if ilc_lap_t0 is None:
+                            ilc_lap_t0 = t
                         if ilc_cur_lap is None and pkt_lap >= 1:
                             ilc_cur_lap = pkt_lap
-                            ilc_lap_t0 = t
-                        if ilc_cur_lap is not None:
-                            if pkt_lap > ilc_cur_lap and len(ilc_lap_buf) >= int(ilc_min_samples):
-                                lap_dt = t - (ilc_lap_t0 if ilc_lap_t0 is not None else t0)
-                                mu_new, y_new, slope_new, st = ilc_update_from_samples(
-                                    udp_drv.s,
-                                    udp_drv.mu_map,
-                                    ilc_lap_buf,
-                                    y_old=udp_drv.y,
-                                    slope_old=udp_drv.slope,
+
+                        # Detect GT7 off-track teleport reset (s_m jumps backwards by 20..500m)
+                        # and immediately cut local mu_map -14% + hot-reload so it never loops!
+                        if ilc_prev_s is not None:
+                            ds_back = ilc_prev_s - float(s_m)
+                            if 20.0 <= ds_back <= 500.0 and (t - ilc_last_reset_t) >= 4.0:
+                                ilc_last_reset_t = t
+                                mu_fix = (
+                                    np.ones_like(udp_drv.s, dtype=np.float64)
+                                    if udp_drv.mu_map is None
+                                    else udp_drv.mu_map.copy()
                                 )
-                                udp_drv.update_mu_map(mu_new, y=y_new, slope=slope_new)
-                                save_track_npz_atomic(track_map, mu_new, y=y_new, slope=slope_new)
-                                rec = {
-                                    "lap": len(ilc_history) + 1,
-                                    "tel_lap": ilc_cur_lap,
-                                    "lap_time_s": round(float(lap_dt), 2),
-                                    "est_s": round(float(udp_drv.lap_time_est), 2),
-                                    **st,
-                                }
-                                ilc_history.append(rec)
+                                m_bad = (udp_drv.s >= max(0.0, ilc_prev_s - 200.0)) & (udp_drv.s <= min(float(udp_drv.s[-1]), ilc_prev_s + 80.0))
+                                mu_fix[m_bad] = np.clip(mu_fix[m_bad] * 0.86, 0.52, 1.14)
+                                udp_drv.update_mu_map(mu_fix)
+                                save_track_npz_atomic(track_map, mu_fix, y=udp_drv.y, slope=udp_drv.slope)
                                 print(
-                                    f"AUTO_ILC_LAP lap={rec['lap']} time={rec['lap_time_s']:.2f}s "
-                                    f"up={rec['segments_up']} dn={rec['segments_down']} hold={rec['segments_hold']} "
-                                    f"max_err={rec['max_lat_m']:.2f}m slope3d={rec['learned_3d_slope']} est={rec['est_s']:.2f}s",
+                                    f"AUTO_ILC_RESET_HEAL t={t:.1f}s reset={ilc_prev_s:.0f}m->{s_m:.0f}m cut=-14% est={udp_drv.lap_time_est:.2f}s",
                                     flush=True,
                                 )
-                                ilc_lap_buf.clear()
-                                ilc_cur_lap = pkt_lap
-                                ilc_lap_t0 = t
-                                if max_ilc_laps > 0 and len(ilc_history) >= int(max_ilc_laps):
-                                    print(f"AUTO_ILC_DONE max_laps={max_ilc_laps}", flush=True)
-                                    break
-                                if (
-                                    len(ilc_history) >= 3
-                                    and ilc_history[-1]["segments_down"] == 0
-                                    and ilc_history[-2]["segments_down"] == 0
-                                    and abs(ilc_history[-1]["lap_time_s"] - ilc_history[-2]["lap_time_s"]) < 0.25
-                                ):
-                                    print(f"AUTO_ILC_CONVERGED laps={len(ilc_history)}", flush=True)
-                                    break
-                            else:
-                                ilc_lap_buf.append((
-                                    float(s_m),
-                                    float(u_info["dist_err"]),
-                                    float(abs(cmd[0])),
-                                    float(pkt.get("front_slip", 0.0)),
-                                    float(pkt.get("rear_slip", 0.0)),
-                                    float(cmd[2]),
-                                    float(pkt.get("speed_kph", 0.0)),
-                                    float(pkt.get("y", 0.0)),
-                                ))
+
+                        # Detect lap crossing via start/finish s_m wrap-around (Time Trial) OR pkt_lap++
+                        s_wrapped = (ilc_prev_s is not None) and (ilc_prev_s > 11500.0) and (float(s_m) < 2000.0)
+                        lap_inc = (ilc_cur_lap is not None) and (pkt_lap > ilc_cur_lap)
+                        if (s_wrapped or lap_inc) and len(ilc_lap_buf) >= int(ilc_min_samples):
+                            lap_dt = t - (ilc_lap_t0 if ilc_lap_t0 is not None else t0)
+                            mu_new, y_new, slope_new, st = ilc_update_from_samples(
+                                udp_drv.s,
+                                udp_drv.mu_map,
+                                ilc_lap_buf,
+                                y_old=udp_drv.y,
+                                slope_old=udp_drv.slope,
+                            )
+                            udp_drv.update_mu_map(mu_new, y=y_new, slope=slope_new)
+                            save_track_npz_atomic(track_map, mu_new, y=y_new, slope=slope_new)
+                            rec = {
+                                "lap": len(ilc_history) + 1,
+                                "tel_lap": pkt_lap,
+                                "lap_time_s": round(float(lap_dt), 2),
+                                "est_s": round(float(udp_drv.lap_time_est), 2),
+                                **st,
+                            }
+                            ilc_history.append(rec)
+                            print(
+                                f"AUTO_ILC_LAP lap={rec['lap']} time={rec['lap_time_s']:.2f}s "
+                                f"up={rec['segments_up']} dn={rec['segments_down']} hold={rec['segments_hold']} "
+                                f"max_err={rec['max_lat_m']:.2f}m slope3d={rec['learned_3d_slope']} est={rec['est_s']:.2f}s",
+                                flush=True,
+                            )
+                            ilc_lap_buf.clear()
+                            ilc_cur_lap = pkt_lap if pkt_lap >= 1 else ilc_cur_lap
+                            ilc_lap_t0 = t
+                            if max_ilc_laps > 0 and len(ilc_history) >= int(max_ilc_laps):
+                                print(f"AUTO_ILC_DONE max_laps={max_ilc_laps}", flush=True)
+                                break
+                            if (
+                                len(ilc_history) >= 3
+                                and ilc_history[-1]["segments_down"] == 0
+                                and ilc_history[-2]["segments_down"] == 0
+                                and abs(ilc_history[-1]["lap_time_s"] - ilc_history[-2]["lap_time_s"]) < 0.25
+                            ):
+                                print(f"AUTO_ILC_CONVERGED laps={len(ilc_history)}", flush=True)
+                                break
+                        elif s_wrapped:
+                            # Out-lap crossing start/finish: start clean Lap 1 buffer
+                            ilc_lap_buf.clear()
+                            ilc_lap_t0 = t
+                            print(f"AUTO_ILC_LAP1_ARMED t={t:.1f}s s={s_m:.0f}m", flush=True)
+                        else:
+                            ilc_lap_buf.append((
+                                float(s_m),
+                                float(u_info["dist_err"]),
+                                float(abs(cmd[0])),
+                                float(pkt.get("front_slip", 0.0)),
+                                float(pkt.get("rear_slip", 0.0)),
+                                float(cmd[2]),
+                                float(pkt.get("speed_kph", 0.0)),
+                                float(pkt.get("y", 0.0)),
+                            ))
+                        ilc_prev_s = float(s_m)
 
                     # Lap-complete detection with grid-start protection
                     if grid_wait is None:

@@ -213,6 +213,42 @@ class TestAsyncRunner(unittest.TestCase):
                 self.assertIn("y", loaded.files)
                 self.assertIn("slope", loaded.files)
 
+    def test_auto_ilc_reset_heal_cuts_local_mu_map(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            s = np.arange(0, 1000, dtype=np.float64)
+            tmap = td / "heal_track.npz"
+            np.savez(tmap, s=s, x=s, z=np.zeros_like(s), kappa=np.full_like(s, 0.002), mu_map=np.full_like(s, 0.95))
+
+            class _ResetTel:
+                def __init__(self):
+                    self.k = 0
+                def poll(self):
+                    self.k += 1
+                    # Advance to 500m then teleport back to 420m (simulating GT7 off-track reset)
+                    si = 480.0 + self.k * 2.0 if self.k < 12 else 420.0 + (self.k - 12) * 2.0
+                    return {
+                        "x": si, "y": 0.0, "z": 0.0, "vx": 30.0, "vz": 0.0,
+                        "speed_kph": 108.0, "yaw_rate": 0.0, "front_slip": 0.0, "rear_slip": 0.0,
+                        "fuel_pct": 100.0, "lap": 0, "car_id": 210, "on_track": True, "paused": False,
+                    }
+
+            run_60hz_session(
+                td / "heal_sess",
+                tmap,
+                seconds=0.35,
+                auto_ilc_loop=True,
+                max_ilc_laps=1,
+                ilc_min_samples=500,
+                menu_mod=_DummyMenu(),
+                video_mod=_DummyVideo(),
+                tel_obj=_ResetTel(),
+            )
+            with np.load(tmap) as loaded:
+                # 300..580m around the 500m reset point should have been cut by -14%
+                self.assertLess(float(loaded["mu_map"][450]), 0.85)
+                self.assertAlmostEqual(float(loaded["mu_map"][100]), 0.95, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()
