@@ -116,17 +116,17 @@ def solve_min_time_profile(
     denom = np.maximum(absk - aero_lat_k * mm, 1e-6)
     v_lim = np.minimum(v_top, np.sqrt((a_lat_base * mm) / denom))
 
-    # 1b. Optional DualSense steering-saturation speed limit:
-    #     arctan(wheelbase_m * |k|) * steer_scale_fn(v_kph) <= max_steer_cmd
+    # 1b. Optional DualSense steering-saturation speed limit (HIGH-SPEED ONLY, v >= 160 kph):
+    #     Low-speed hairpins have full mechanical steering lock; DualSense speed-sensitive
+    #     attenuation only restricts high-speed curves (e.g. Porsche Curves / 9050m kink).
     if steer_scale_fn is not None and max_steer_cmd > 0:
+        v_sat_min_ms = 160.0 / 3.6
         delta_req = np.arctan(wheelbase_m * absk)
-        # Evaluate only on curved points where steering could plausibly saturate
-        curved = np.nonzero(delta_req > 1e-4)[0]
+        curved = np.nonzero((delta_req > 1e-4) & (v_lim > v_sat_min_ms))[0]
         if len(curved) > 0:
-            v_lo = np.full(len(curved), 8.0, dtype=np.float64)
+            v_lo = np.full(len(curved), v_sat_min_ms, dtype=np.float64)
             v_hi = v_lim[curved].copy()
             d_c = delta_req[curved]
-            # Check which points actually exceed max_steer_cmd at v_hi
             scale_hi = np.array([float(steer_scale_fn(v * 3.6)) for v in v_hi], dtype=np.float64)
             need = (d_c * scale_hi) > max_steer_cmd
             if np.any(need):

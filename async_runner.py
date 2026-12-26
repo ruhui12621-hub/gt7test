@@ -1097,9 +1097,11 @@ def run_60hz_session(
                                 print(f"AUTO_ILC_CONVERGED laps={len(ilc_history)}", flush=True)
                                 break
                         elif s_wrapped:
-                            # Out-lap crossing start/finish: start clean Lap 1 buffer
+                            # Out-lap crossing start/finish: start clean Lap 1 buffer and sync pkt_lap
                             ilc_lap_buf.clear()
                             ilc_lap_t0 = t
+                            if pkt_lap >= 1:
+                                ilc_cur_lap = pkt_lap
                             print(f"AUTO_ILC_LAP1_ARMED t={t:.1f}s s={s_m:.0f}m", flush=True)
                         else:
                             ilc_lap_buf.append((
