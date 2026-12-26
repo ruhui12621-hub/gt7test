@@ -45,6 +45,39 @@ class TestGT7Telemetry(unittest.TestCase):
         self.assertAlmostEqual(pkt["front_slip"], 0.0, places=2)
         self.assertAlmostEqual(pkt["rear_slip"], 0.15, places=2)
 
+    def test_wait_fresh_returns_latest_queued_packet(self):
+        import socket
+        from gt7_telemetry import GT7Telemetry
+
+        tel = GT7Telemetry.__new__(GT7Telemetry)
+        tel.ps5_ip = "127.0.0.1"
+        tel.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        tel.sock.bind(("127.0.0.1", 0))
+        tel.sock.setblocking(False)
+        tel._last_hb = 1e18  # suppress heartbeat send
+        tel.latest = None
+        port = tel.sock.getsockname()[1]
+
+        def _make_pkt(speed_ms):
+            p = bytearray(296)
+            struct.pack_into("<I", p, 0x00, MAGIC)
+            struct.pack_into("<f", p, 0x4C, speed_ms)
+            struct.pack_into("<H", p, 0x8E, 0x0001)
+            return _encrypt_packet(bytes(p))
+
+        tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            # Queue two packets back-to-back; wait_fresh should return the newest one (60 m/s)
+            tx.sendto(_make_pkt(30.0), ("127.0.0.1", port))
+            tx.sendto(_make_pkt(60.0), ("127.0.0.1", port))
+            pkt, fresh = tel.wait_fresh(timeout=0.2)
+            self.assertTrue(fresh)
+            self.assertIsNotNone(pkt)
+            self.assertAlmostEqual(pkt["speed_kph"], 216.0, places=1)
+        finally:
+            tx.close()
+            tel.close()
+
 
 if __name__ == "__main__":
     unittest.main()

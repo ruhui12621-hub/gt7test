@@ -4,6 +4,7 @@ Provides exact 60 Hz world position (x, y, z), velocity, speed_kph, fuel_pct,
 lap count, and pause/on-track flags with zero external crypto dependencies.
 """
 
+import select
 import socket
 import struct
 import time
@@ -83,7 +84,9 @@ def decrypt_packet(data):
     iv2 = iv1 ^ 0xDEADBEAF
     nonce = struct.pack("<II", iv2, iv1)
     keystream = b"".join(_salsa20_block(KEY, nonce, ctr) for ctr in range(5))
-    plain = bytes(a ^ b for a, b in zip(data[:296], keystream[:296]))
+    plain = (
+        int.from_bytes(data[:296], "little") ^ int.from_bytes(keystream[:296], "little")
+    ).to_bytes(296, "little")
     if struct.unpack("<I", plain[0:4])[0] != MAGIC:
         return None
     return plain
@@ -178,17 +181,41 @@ class GT7Telemetry:
             self._last_hb = now
 
     def poll(self):
-        """Drain queued UDP packets and return the freshest parsed dict (or latest)."""
+        """Drain queued UDP packets and decrypt only the freshest valid packet."""
         self.heartbeat()
+        raw_pkts = []
         while True:
             try:
                 data, _ = self.sock.recvfrom(4096)
+                raw_pkts.append(data)
             except (socket.timeout, BlockingIOError):
                 break
+        for data in reversed(raw_pkts):
             plain = decrypt_packet(data)
             if plain is not None:
                 self.latest = parse_packet(plain)
+                break
         return self.latest
+
+    def wait_fresh(self, timeout=0.025):
+        """Event-driven wait for the next PS5 UDP packet (eliminates fixed-tick phase lag)."""
+        self.heartbeat()
+        ready, _, _ = select.select([self.sock], [], [], timeout)
+        if not ready:
+            return self.latest, False
+        raw_pkts = []
+        while True:
+            try:
+                data, _ = self.sock.recvfrom(4096)
+                raw_pkts.append(data)
+            except (socket.timeout, BlockingIOError):
+                break
+        for data in reversed(raw_pkts):
+            plain = decrypt_packet(data)
+            if plain is not None:
+                self.latest = parse_packet(plain)
+                return self.latest, True
+        return self.latest, False
 
     def set_nonblocking(self):
         """Switch UDP socket to zero-wait non-blocking mode for true 60.0 Hz control loops."""

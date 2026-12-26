@@ -107,6 +107,41 @@ class TestAsyncRunner(unittest.TestCase):
             self.assertTrue(res["csv_path"].exists())
             self.assertIn("options", menu.presses)
 
+    def test_event_driven_wait_fresh_and_nonblocking_sender(self):
+        class _EventTel(_DummyTel):
+            def wait_fresh(self, timeout=0.025):
+                time.sleep(0.012)
+                return self.poll(), True
+
+        class _SlowDriver(_DummyDriver):
+            def update(self, steer, gas, brake, lease_ms=150):
+                time.sleep(0.025)  # Slower than 60 Hz; must NOT block the main MPC loop
+                super().update(steer, gas, brake, lease_ms=lease_ms)
+
+        class _SlowMenu(_DummyMenu):
+            def Driver(self):
+                return _SlowDriver(self.cmds)
+
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            s = np.arange(0, 1000, dtype=np.float64)
+            tmap = td / "track.npz"
+            np.savez(tmap, s=s, x=s.copy(), z=np.zeros_like(s), kappa=np.zeros_like(s))
+            menu = _SlowMenu()
+            res = run_60hz_session(
+                td / "sess",
+                tmap,
+                seconds=0.30,
+                one_lap=False,
+                auto_strategy=False,
+                menu_mod=menu,
+                video_mod=_DummyVideo(),
+                tel_obj=_EventTel(),
+            )
+            # Even with 25ms slow driver IPC, event-driven loop should complete >=15 ticks in 0.30s
+            self.assertGreaterEqual(res["ticks"], 15)
+            self.assertGreater(len(menu.cmds), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
