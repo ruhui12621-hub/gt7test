@@ -59,8 +59,23 @@ Never optimize purely from aggregate lap times or CSV averages. After every comp
   - Never trigger `AUTO_STRATEGY_EMERGENCY_PIT` on the final lap (`cur_lap >= eff_total_laps`). Only fill full tank (`max(4, laps_left)`) on mid-race pits (`<= L3`).
 
 ## 4. Verification Gate Before Every PS5 Run & Commit
-1. Run full unit test suite (must be 100% pass):
+1. Run full unit test suite (must be 100% pass, currently **109/109**):
    ```powershell
+   $env:PYTHONPATH = 'C:\Users\admin\Desktop\新建文件夹\ChiakiForge-Windows-x64\ChiakiForge;C:\Users\admin\Documents\Codex\2026-12-20\obs-2\work\lib;.'
    python -m unittest discover -s . -p "test_*.py" -q
    ```
 2. Verify offline digital-twin simulation (`offline_sim.py` with `MPCTrackDriver` + `profiles/car_210_r34.json` + `track_udp_r34_ilc.npz`) completes with **`off_track_steps == 0`**.
+
+## 5. Current Handoff State (Latest Verified Baseline)
+- **Control & Perception Stack**:
+  - **Event-driven 60 Hz loop** (`gt7_telemetry.py` `wait_fresh()` + `_AsyncDriverSender` non-blocking IPC): achieved **`59.7 Hz`** (`dt_med = 16.0 ms`) live on PS5.
+  - **GIL-free isolated-process vision** (`ProcessVisionWorker` via Windows `spawn` + shared memory, `ABOVE_NORMAL` control / `BELOW_NORMAL` vision priority).
+  - **Spatio-Temporal Frenet Corridor MPC** (`mpc_driver.py` + `traffic_model.py`): 12-step (0.84 s) joint steering & rival-matched braking corridor with blind-spot side-proximity guards and active oversteer spin-catch.
+  - **3D Slope + High-Speed Steering-Saturation Physics** (`udp_track.py`, `udp_driver.py`): `solve_min_time_profile` incorporates `g * sin(theta(s))` longitudinal road grade and high-speed (`v >= 160 km/h`) DualSense steering-saturation limits.
+  - **Unattended Time-Trial Auto-ILC (`--auto-ilc-loop`)** (`auto_ilc.py`, `async_runner.py`): 4-signal (`lat_err`, `abs_steer`, `front_slip`, `rear_slip`) two-tier (`+6%` / `+2.5%`) per-30m hot-reload (`< 2 ms`), automatic 3D `y(s)/slope(s)` learning, and live GT7 teleport-reset self-healing (`AUTO_ILC_RESET_HEAL` + repeated-reset stop guard).
+  - **Multi-Car Offline Traffic Simulator** (`offline_sim.py` `RivalCar` + `simulate_traffic_scenario`): sub-second CPU batch stress-testing of overtaking & collision avoidance.
+- **Verified Live PS5 Benchmarks (R34 `car_id=210`, PP 699.90, IM)**:
+  - **Time Trial (dry, 0 resets, 0 crashes)**: **`4'36.749`** (`med_err = 0.311 m`, `p95_err = 1.00 m`, `full_gas = 63.0%`, `v_max = 318.2 km/h`).
+  - **Track maps (`track_udp_r34_ilc.npz` & `track_udp.npz`)**: include learned 3D elevation `y ∈ [-12.8, +24.6] m` / `slope ∈ [-0.066, +0.065]`, fixed 9050 m narrow-kink line (`+2.2 m` right), and legal Ford Chicane 2 line (around red/blue island, zero Time Trial resets, `HARD_MU_CAPS` locked at `0.50`).
+- **Next High-Leverage Optimization Target**:
+  - Apply **minimum-curvature (outside-inside-outside) racing line optimization** (`min_curvature_line.py`) on top of the 3D-slope map + push Porsche Curves (`mu_med = 1.10`) to break **`4'25`** dry pace (matching/beating leading WTC 700 AI).
