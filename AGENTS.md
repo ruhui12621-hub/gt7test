@@ -2,6 +2,11 @@
 
 Any AI agent opening this repository MUST follow these workflow, verification, and post-lap spot-check rules before modifying code or running PS5 sessions.
 
+## 0. Companion Repositories (Input & Capture Stack)
+When investigating controller latency, Named Pipe `menu.Driver()` IPC, OBS frame capture, or Chiaki UDP feedback transmission, refer directly to these upstream source repositories (no need to ask the user for locations):
+- **ChiakiForge (Windows Bundle, Named Pipe `api/menu.py`, OBS `api/forge-frame.c` / `api/video.py`)**: https://github.com/ruhui12621-hub/ChiakiForge
+- **Chiaki Controller Core (`gui/include/menuapi.h`, `lib/src/feedbacksender.c`, C/Qt controller sender)**: https://github.com/ruhui12621-hub/chiaki-ng-controller
+
 ## 1. Two-Stage Pit-Exit Race Workflow
 - Always run Le Mans WTC 700 (30-min) in **two stages split at Pit Exit (`PIT_EXIT_PAUSED`)**:
   1. **Stage 1**: Rolling start (`--rolling-start --auto-strategy --total-laps 0 --seconds 1200`) -> Laps 1–3 -> Pit stop (fresh IM tires + full tank) -> automatic `PIT_EXIT_PAUSED`.

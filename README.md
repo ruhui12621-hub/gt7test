@@ -1,6 +1,6 @@
 # GT7 Le Mans Autonomous Racing Stack (60 Hz UDP + 15 Hz Vision + Auto-ILC)
 
-End-to-end closed-loop autonomous racing system for **Gran Turismo 7** (PS5 via [ChiakiForge](https://github.com/ruhui12621-hub/ChiakiForge) + 60 Hz Salsa20 UDP telemetry) targeting **Circuit de la Sarthe WTC 700 (30-min)**.
+End-to-end closed-loop autonomous racing system for **Gran Turismo 7** (PS5 via [ChiakiForge](https://github.com/ruhui12621-hub/ChiakiForge) + [chiaki-ng-controller](https://github.com/ruhui12621-hub/chiaki-ng-controller) + 60 Hz Salsa20 UDP telemetry) targeting **Circuit de la Sarthe WTC 700 (30-min)**.
 
 ## Architecture
 
