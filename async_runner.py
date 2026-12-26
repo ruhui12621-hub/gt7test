@@ -13,6 +13,7 @@ import argparse
 import csv
 import ctypes
 import inspect
+import multiprocessing as mp
 import sys
 import threading
 import time
@@ -130,19 +131,13 @@ class VisionSnapshot:
     ts: float = 0.0
 
 
-class VisionWorker:
-    """Asynchronous 15-20 Hz vision perception worker feeding VisionSnapshot to 60 Hz control."""
+class _VisionProcessor:
+    """Shared stateful 15-20 Hz HUD + TrafficMPC processor (used by both thread and process workers)."""
 
-    def __init__(self, capture_fn, traffic_mpc=None, save_dir=None, save_hz=1.0):
-        self.capture_fn = capture_fn
+    def __init__(self, traffic_mpc=None, save_dir=None, save_hz=1.0):
         self.traffic_mpc = traffic_mpc
         self.save_dir = Path(save_dir) if save_dir else None
         self.save_hz = float(save_hz)
-        self._lock = threading.Lock()
-        self._stop = threading.Event()
-        self._snap = VisionSnapshot()
-        self._last_im = None
-        self._nav_state = {"v_kph": 100.0, "kappa_cur": 0.0, "kappa_ahead": 0.0, "room_l": 3.2, "room_r": 3.2}
         self._smooth_wet = None
         self._smooth_wear = 0.0
         self._smooth_front_wear = 0.0
@@ -152,6 +147,230 @@ class VisionWorker:
         self._last_hud_t = None
         self._rem_time_s = -1.0
         self._rem_buf = []
+        self._last_save = -1.0
+        self._save_idx = 0
+
+    def process(self, seq, im, t, v_kph, k_cur, k_ahd, room_l, room_r):
+        lat_bias, gas_cap, brk_min, mode = (0.0, 255, 0, "clear")
+        if self.traffic_mpc is not None:
+            lat_bias, gas_cap, brk_min, mode = self.traffic_mpc.step(
+                t,
+                im,
+                v_kph,
+                k_cur,
+                kappa_ahead=k_ahd,
+                wetness=float(self._smooth_wet or 0.0),
+                room_left_m=room_l,
+                room_right_m=room_r,
+            )
+
+        hud_dt = 0.07 if self._last_hud_t is None else float(np.clip(t - self._last_hud_t, 0.01, 0.5))
+        self._last_hud_t = t
+
+        # Rolling median (45 frames ~3s) + physical rate clamp: rejects transient blue Le Mans curbs
+        # passing behind the transparent wetness bar (which caused 0.00 -> 0.48 dry-track false spikes).
+        w_raw = wetness(im)
+        if w_raw is not None:
+            self._wet_buf.append(float(w_raw))
+            if len(self._wet_buf) > 45:
+                self._wet_buf.pop(0)
+            w_med = float(np.median(self._wet_buf))
+            if self._smooth_wet is None:
+                self._smooth_wet = w_med
+            else:
+                max_dw = 0.04 * hud_dt
+                self._smooth_wet = float(np.clip(w_med, self._smooth_wet - max_dw, self._smooth_wet + max_dw))
+
+        # Rolling median (45 frames ~3s) + physical rate clamp: rejects red braking-zone road stripes
+        # passing behind the transparent tire bars (which caused 0.23 -> 0.76 transient spikes).
+        wear = detect_tire_wear(im)
+        self._wear_buf.append(float(wear["max"]))
+        self._fwear_buf.append(float(wear["front_max"]))
+        if len(self._wear_buf) > 45:
+            self._wear_buf.pop(0)
+            self._fwear_buf.pop(0)
+        wear_med = float(np.median(self._wear_buf))
+        fwear_med = float(np.median(self._fwear_buf))
+        max_tw = 0.025 * hud_dt
+        self._smooth_wear = float(np.clip(wear_med, self._smooth_wear - max_tw, self._smooth_wear + max_tw))
+        self._smooth_front_wear = float(np.clip(fwear_med, self._smooth_front_wear - max_tw, self._smooth_front_wear + max_tw))
+        pit_mod = pit_autodrive_active(im)
+        bcam = is_bumper_cam(im)
+        mfd = detect_mfd_page(im)
+        rem_s = read_remaining_time_s(im)
+        if rem_s is not None:
+            self._rem_buf.append(rem_s)
+            if len(self._rem_buf) > 7:
+                self._rem_buf.pop(0)
+            if len(self._rem_buf) >= 3:
+                med = float(np.median(self._rem_buf))
+                if self._rem_time_s < 0 or abs(med - self._rem_time_s) < 90.0:
+                    self._rem_time_s = med
+
+        if self.save_dir is not None and self.save_hz > 0 and (t - self._last_save) >= (1.0 / self.save_hz):
+            self._last_save = t
+            cv2.imwrite(str(self.save_dir / f"v_{self._save_idx:04d}.jpg"), im)
+            self._save_idx += 1
+
+        return VisionSnapshot(
+            lat_bias_m=float(lat_bias),
+            gas_cap=int(gas_cap),
+            brake_min=int(brk_min),
+            mpc_mode=str(mode),
+            wetness=float(self._smooth_wet or 0.0),
+            tire_wear=float(self._smooth_wear),
+            front_wear=float(self._smooth_front_wear),
+            pit_modal=bool(pit_mod),
+            bumper_cam=bool(bcam),
+            mfd_page=str(mfd),
+            rem_time_s=float(self._rem_time_s),
+            frame_seq=int(seq),
+            ts=float(t),
+        )
+
+
+def _set_process_priority_win32(priority_class):
+    if sys.platform != "win32":
+        return
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.SetPriorityClass(k32.GetCurrentProcess(), int(priority_class))
+    except Exception:
+        pass
+
+
+def _vision_process_main(nav_buf, snap_num, snap_mode, snap_mfd, stop_ev, save_dir_str, save_hz, video_mod_name, extra_paths):
+    """Isolated OS process running 15-20 Hz OpenCV + PyTorch vision with zero GIL contention."""
+    for p in extra_paths:
+        if p and p not in sys.path:
+            sys.path.insert(0, p)
+    _set_process_priority_win32(0x00004000)  # BELOW_NORMAL_PRIORITY_CLASS
+    cv2.setNumThreads(1)
+    try:
+        import torch as _torch
+        _torch.set_num_threads(1)
+    except Exception:
+        pass
+    import importlib
+    video_mod = importlib.import_module(video_mod_name)
+    traffic_mpc = TrafficMPC(load_default_detector())
+    proc = _VisionProcessor(traffic_mpc=traffic_mpc, save_dir=save_dir_str, save_hz=save_hz)
+    t0 = time.monotonic()
+    last_seq = -1
+    while not stop_ev.is_set():
+        try:
+            seq, im = capture_obs_frame(video_mod)
+        except Exception:
+            time.sleep(0.02)
+            continue
+        if seq == last_seq or im is None:
+            time.sleep(0.01)
+            continue
+        last_seq = seq
+        t = time.monotonic() - t0
+        with nav_buf.get_lock():
+            v_kph, k_cur, k_ahd, room_l, room_r = nav_buf[0], nav_buf[1], nav_buf[2], nav_buf[3], nav_buf[4]
+        snap = proc.process(seq, im, t, v_kph, k_cur, k_ahd, room_l, room_r)
+        mode_b = snap.mpc_mode.encode("ascii", errors="ignore")[:31]
+        mfd_b = snap.mfd_page.encode("ascii", errors="ignore")[:15]
+        with snap_num.get_lock():
+            snap_num[0] = snap.lat_bias_m
+            snap_num[1] = float(snap.gas_cap)
+            snap_num[2] = float(snap.brake_min)
+            snap_num[3] = snap.wetness
+            snap_num[4] = snap.tire_wear
+            snap_num[5] = snap.front_wear
+            snap_num[6] = 1.0 if snap.pit_modal else 0.0
+            snap_num[7] = 1.0 if snap.bumper_cam else 0.0
+            snap_num[8] = snap.rem_time_s
+            snap_num[9] = float(snap.frame_seq)
+            snap_num[10] = snap.ts
+            snap_mode.value = mode_b
+            snap_mfd.value = mfd_b
+
+
+class ProcessVisionWorker:
+    """Isolated-process 15-20 Hz vision worker: completely eliminates Python GIL contention."""
+
+    def __init__(self, save_dir=None, save_hz=1.0, video_mod_name="video"):
+        self._ctx = mp.get_context("spawn")
+        self._nav_buf = self._ctx.Array("d", [100.0, 0.0, 0.0, 3.2, 3.2])
+        self._snap_num = self._ctx.Array("d", [0.0, 255.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0])
+        self._snap_mode = self._ctx.Array("c", 32)
+        self._snap_mode.value = b"clear"
+        self._snap_mfd = self._ctx.Array("c", 16)
+        self._snap_mfd.value = b"other"
+        self._stop_ev = self._ctx.Event()
+        self._save_dir_str = str(save_dir) if save_dir else None
+        self._save_hz = float(save_hz)
+        self._video_mod_name = str(video_mod_name)
+        self._proc = None
+
+    def update_nav(self, v_kph, kappa_cur, kappa_ahead, room_left_m=3.2, room_right_m=3.2):
+        with self._nav_buf.get_lock():
+            self._nav_buf[0] = float(v_kph)
+            self._nav_buf[1] = float(kappa_cur)
+            self._nav_buf[2] = float(kappa_ahead)
+            self._nav_buf[3] = float(room_left_m)
+            self._nav_buf[4] = float(room_right_m)
+
+    def snapshot(self):
+        with self._snap_num.get_lock():
+            return VisionSnapshot(
+                lat_bias_m=float(self._snap_num[0]),
+                gas_cap=int(self._snap_num[1]),
+                brake_min=int(self._snap_num[2]),
+                mpc_mode=self._snap_mode.value.decode("ascii", errors="ignore") or "clear",
+                wetness=float(self._snap_num[3]),
+                tire_wear=float(self._snap_num[4]),
+                front_wear=float(self._snap_num[5]),
+                pit_modal=bool(self._snap_num[6] >= 0.5),
+                bumper_cam=bool(self._snap_num[7] >= 0.5),
+                mfd_page=self._snap_mfd.value.decode("ascii", errors="ignore") or "other",
+                rem_time_s=float(self._snap_num[8]),
+                frame_seq=int(self._snap_num[9]),
+                ts=float(self._snap_num[10]),
+            )
+
+    def start(self):
+        self._proc = self._ctx.Process(
+            target=_vision_process_main,
+            args=(
+                self._nav_buf,
+                self._snap_num,
+                self._snap_mode,
+                self._snap_mfd,
+                self._stop_ev,
+                self._save_dir_str,
+                self._save_hz,
+                self._video_mod_name,
+                tuple(sys.path),
+            ),
+            name="VisionProcess",
+            daemon=True,
+        )
+        self._proc.start()
+
+    def stop(self):
+        self._stop_ev.set()
+        if self._proc is not None:
+            self._proc.join(timeout=2.5)
+            if self._proc.is_alive():
+                self._proc.terminate()
+                self._proc.join(timeout=1.0)
+
+
+class VisionWorker:
+    """In-process threaded 15-20 Hz vision worker (fallback for mock video_mod in unit tests)."""
+
+    def __init__(self, capture_fn, traffic_mpc=None, save_dir=None, save_hz=1.0):
+        self.capture_fn = capture_fn
+        self._proc = _VisionProcessor(traffic_mpc=traffic_mpc, save_dir=save_dir, save_hz=save_hz)
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._snap = VisionSnapshot()
+        self._last_im = None
+        self._nav_state = {"v_kph": 100.0, "kappa_cur": 0.0, "kappa_ahead": 0.0, "room_l": 3.2, "room_r": 3.2}
         self._thread = None
         self._t0 = time.monotonic()
 
@@ -183,8 +402,6 @@ class VisionWorker:
 
     def _loop(self):
         last_seq = -1
-        last_save = -1.0
-        save_idx = 0
         while not self._stop.is_set():
             try:
                 seq, im = self.capture_fn()
@@ -204,85 +421,10 @@ class VisionWorker:
                 room_l = self._nav_state["room_l"]
                 room_r = self._nav_state["room_r"]
 
-            lat_bias, gas_cap, brk_min, mode = (0.0, 255, 0, "clear")
-            if self.traffic_mpc is not None:
-                lat_bias, gas_cap, brk_min, mode = self.traffic_mpc.step(
-                    t,
-                    im,
-                    v_kph,
-                    k_cur,
-                    kappa_ahead=k_ahd,
-                    wetness=float(self._smooth_wet or 0.0),
-                    room_left_m=room_l,
-                    room_right_m=room_r,
-                )
-
-            hud_dt = 0.07 if self._last_hud_t is None else float(np.clip(t - self._last_hud_t, 0.01, 0.5))
-            self._last_hud_t = t
-
-            # Rolling median (45 frames ~3s) + physical rate clamp: rejects transient blue Le Mans curbs
-            # passing behind the transparent wetness bar (which caused 0.00 -> 0.48 dry-track false spikes).
-            w_raw = wetness(im)
-            if w_raw is not None:
-                self._wet_buf.append(float(w_raw))
-                if len(self._wet_buf) > 45:
-                    self._wet_buf.pop(0)
-                w_med = float(np.median(self._wet_buf))
-                if self._smooth_wet is None:
-                    self._smooth_wet = w_med
-                else:
-                    max_dw = 0.04 * hud_dt
-                    self._smooth_wet = float(np.clip(w_med, self._smooth_wet - max_dw, self._smooth_wet + max_dw))
-
-            # Rolling median (45 frames ~3s) + physical rate clamp: rejects red braking-zone road stripes
-            # passing behind the transparent tire bars (which caused 0.23 -> 0.76 transient spikes).
-            wear = detect_tire_wear(im)
-            self._wear_buf.append(float(wear["max"]))
-            self._fwear_buf.append(float(wear["front_max"]))
-            if len(self._wear_buf) > 45:
-                self._wear_buf.pop(0)
-                self._fwear_buf.pop(0)
-            wear_med = float(np.median(self._wear_buf))
-            fwear_med = float(np.median(self._fwear_buf))
-            max_tw = 0.025 * hud_dt
-            self._smooth_wear = float(np.clip(wear_med, self._smooth_wear - max_tw, self._smooth_wear + max_tw))
-            self._smooth_front_wear = float(np.clip(fwear_med, self._smooth_front_wear - max_tw, self._smooth_front_wear + max_tw))
-            pit_mod = pit_autodrive_active(im)
-            bcam = is_bumper_cam(im)
-            mfd = detect_mfd_page(im)
-            rem_s = read_remaining_time_s(im)
-            if rem_s is not None:
-                self._rem_buf.append(rem_s)
-                if len(self._rem_buf) > 7:
-                    self._rem_buf.pop(0)
-                if len(self._rem_buf) >= 3:
-                    med = float(np.median(self._rem_buf))
-                    if self._rem_time_s < 0 or abs(med - self._rem_time_s) < 90.0:
-                        self._rem_time_s = med
-
-            snap = VisionSnapshot(
-                lat_bias_m=float(lat_bias),
-                gas_cap=int(gas_cap),
-                brake_min=int(brk_min),
-                mpc_mode=str(mode),
-                wetness=float(self._smooth_wet or 0.0),
-                tire_wear=float(self._smooth_wear),
-                front_wear=float(self._smooth_front_wear),
-                pit_modal=bool(pit_mod),
-                bumper_cam=bool(bcam),
-                mfd_page=str(mfd),
-                rem_time_s=float(self._rem_time_s),
-                frame_seq=int(seq),
-                ts=float(t),
-            )
+            snap = self._proc.process(seq, im, t, v_kph, k_cur, k_ahd, room_l, room_r)
             with self._lock:
                 self._snap = snap
                 self._last_im = im
-
-            if self.save_dir is not None and self.save_hz > 0 and (t - last_save) >= (1.0 / self.save_hz):
-                last_save = t
-                cv2.imwrite(str(self.save_dir / f"v_{save_idx:04d}.jpg"), im)
-                save_idx += 1
 
 
 _FRAME_BUF = None
@@ -334,12 +476,14 @@ def run_60hz_session(
     video_mod=None,
     tel_obj=None,
 ):
-    """Run a decoupled 60 Hz UDP closed-loop session with 15 Hz async vision."""
+    """Run a decoupled 60 Hz UDP closed-loop session with isolated-process 15 Hz vision."""
+    use_process_vision = (video_mod is None)
     if menu_mod is None:
         import menu as menu_mod
     if video_mod is None:
         import video as video_mod
 
+    _set_process_priority_win32(0x00008000)  # ABOVE_NORMAL_PRIORITY_CLASS for 60 Hz control
     cv2.setNumThreads(1)
     try:
         import torch as _torch
@@ -404,13 +548,16 @@ def run_60hz_session(
             _winmm.timeBeginPeriod(1)
         except Exception:
             _winmm = None
-    traffic_mpc = TrafficMPC(load_default_detector())
-    vis_worker = VisionWorker(
-        lambda: capture_obs_frame(video_mod),
-        traffic_mpc=traffic_mpc,
-        save_dir=root,
-        save_hz=1.0,
-    )
+    if use_process_vision:
+        vis_worker = ProcessVisionWorker(save_dir=root, save_hz=1.0, video_mod_name="video")
+    else:
+        traffic_mpc = TrafficMPC(load_default_detector())
+        vis_worker = VisionWorker(
+            lambda: capture_obs_frame(video_mod),
+            traffic_mpc=traffic_mpc,
+            save_dir=root,
+            save_hz=1.0,
+        )
 
     auto_total_laps = (total_laps <= 0)
     eff_total_laps = 7 if auto_total_laps else int(total_laps)

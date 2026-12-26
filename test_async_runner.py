@@ -5,7 +5,7 @@ from pathlib import Path
 
 import numpy as np
 
-from async_runner import VisionWorker, run_60hz_session
+from async_runner import ProcessVisionWorker, VisionWorker, run_60hz_session
 
 
 class _DummyDriver:
@@ -141,6 +141,40 @@ class TestAsyncRunner(unittest.TestCase):
             # Even with 25ms slow driver IPC, event-driven loop should complete >=15 ticks in 0.30s
             self.assertGreaterEqual(res["ticks"], 15)
             self.assertGreater(len(menu.cmds), 0)
+
+    def test_process_vision_worker_isolated_spawn(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            # Write a tiny picklable/importable mock video module on sys.path
+            (td / "mock_vid_mod.py").write_text(
+                "import numpy as np\n"
+                "_seq = 0\n"
+                "_raw = np.full((540, 960, 4), 40, dtype=np.uint8)\n"
+                "_raw[410:440, 620:660] = (230, 0, 0, 255)\n"
+                "def capture(timeout=0.35):\n"
+                "    global _seq\n"
+                "    _seq += 1\n"
+                "    return {'frame': _seq, 'width': 960, 'height': 540, 'age_ms': 1}, _raw.tobytes()\n",
+                encoding="utf-8",
+            )
+            import sys
+            sys.path.insert(0, str(td))
+            worker = ProcessVisionWorker(save_dir=td, save_hz=0.0, video_mod_name="mock_vid_mod")
+            try:
+                worker.start()
+                worker.update_nav(220.0, 0.001, 0.002, 2.5, 2.5)
+                deadline = time.monotonic() + 8.0
+                snap = worker.snapshot()
+                while snap.frame_seq < 1 and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                    snap = worker.snapshot()
+                self.assertGreaterEqual(snap.frame_seq, 1)
+                self.assertTrue(snap.bumper_cam)
+                self.assertEqual(snap.mpc_mode, "clear")
+            finally:
+                worker.stop()
+                if str(td) in sys.path:
+                    sys.path.remove(str(td))
 
 
 if __name__ == "__main__":
