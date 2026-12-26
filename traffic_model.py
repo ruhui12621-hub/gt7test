@@ -63,14 +63,16 @@ def preprocess_frame(frame):
     return np.transpose(rgb, (2, 0, 1))
 
 
-def corridor_clearance(frame, side):
+def corridor_clearance(frame, side, use_outer=True):
     """Continuous asphalt openness score in [0, 1] for passing corridor on side (-1=left, +1=right).
 
-    Uses lo > 58 so dark/black rival cars (glossy gray paint 25..55) are NEVER mistaken for open
-    asphalt, and blends near (115 px) + outer (205 px) passing lanes to spot multi-car walls.
+    Uses lo > 55 so dark/black rival cars (glossy gray paint 25..55) are NEVER mistaken for open
+    asphalt. Blends near (115 px) + outer (205 px) on straights; uses near-only in corners so
+    inner/outer curbs at 205 px never trigger false 'blocked' slams.
     """
+    offs = (115, 205) if use_outer else (115,)
     scores = []
-    for off in (115, 205):
+    for off in offs:
         x = 480 + int(side) * off
         patch = frame[301:348:2, max(0, x - 60) : min(960, x + 60) : 2]
         if patch.size == 0:
@@ -78,7 +80,7 @@ def corridor_clearance(frame, side):
             continue
         hi, lo = patch.max(axis=2), patch.min(axis=2)
         scores.append(float(((hi - lo < 34) & (lo > 55) & (hi < 205)).mean()))
-    return 0.65 * scores[0] + 0.35 * scores[1]
+    return (0.65 * scores[0] + 0.35 * scores[1]) if len(scores) == 2 else scores[0]
 
 
 def detect_road_obstacle(frame):
@@ -389,8 +391,9 @@ class TrafficMPC:
 
             # 2. Active overtaking / evasion line (straights AND corners!)
             if high_speed or car.width >= 105 or prob >= 0.88 or self.last_ttc <= 1.4:
-                clr_l = corridor_clearance(frame, -1)
-                clr_r = corridor_clearance(frame, +1)
+                use_outer = abs(kappa_cur) < 0.0022
+                clr_l = corridor_clearance(frame, -1, use_outer=use_outer)
+                clr_r = corridor_clearance(frame, +1, use_outer=use_outer)
 
                 # Score left (-1) vs right (+1): asphalt clearance + STRONG opposite-rival priority + corner outer line
                 # On straights/grid launch (white start-box lines), 0.58 avoids unnecessary 'blocked' slams
