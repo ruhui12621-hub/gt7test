@@ -79,20 +79,25 @@ class MPCTrackDriver(UDPTrackDriver):
                 room_r, room_l = 1.25, 3.2
         return room_l, room_r
 
-    def _solve_ltv_lateral(self, e_y0, e_psi0, v_seq, k_seq):
-        """Exact 2x2 finite-horizon affine LTV-LQR backward Riccati + forward rollout (<0.2 ms)."""
+    def _solve_ltv_lateral(self, e_y0, e_psi0, v_seq, k_seq, y_ref_seq=None):
+        """Exact 2x2 finite-horizon affine LTV-LQR backward Riccati + forward rollout (<0.25 ms).
+
+        Supports an optional time-varying lateral reference corridor y_ref_seq[0..H]
+        (positive = RIGHT of racing line) so the controller anticipates spatio-temporal
+        obstacle avoidance maneuvers across the full 0.84 s horizon.
+        """
         H = self.horizon
         dt = self.dt_mpc
         L = 2.8
 
-        # Terminal cost P_H = diag(2*q_ey, 2*q_epsi), linear term p_H = [0, 0]
+        # Terminal cost P_H = diag(2*q_ey, 2*q_epsi), linear term l_H = [0, 0]
         p00 = 2.0 * self.q_ey
         p01 = 0.0
         p11 = 2.0 * self.q_epsi
         l0 = 0.0
         l1 = 0.0
 
-        # Store feedback gains K_k = [k0, k1] and feedforward ff_k for forward pass
+        # Store feedback gains K_k = [k0, k1] and affine feedforward ff_k for forward pass
         K0 = np.empty(H, dtype=np.float64)
         K1 = np.empty(H, dtype=np.float64)
         FF = np.empty(H, dtype=np.float64)
@@ -107,6 +112,9 @@ class MPCTrackDriver(UDPTrackDriver):
             R = self.r_delta * (1.0 + (vk / 20.0) ** 2.3)
             a01 = vk * dt
             b1 = -(vk * dt) / L
+            # Shifted error state: tilde_ey[k] = e_y_track[k] + y_ref[k] ->
+            # tilde_ey[k+1] = tilde_ey[k] + a01 * epsi[k] + (y_ref[k+1] - y_ref[k])
+            d0 = float(y_ref_seq[k + 1] - y_ref_seq[k]) if y_ref_seq is not None else 0.0
 
             S = R + b1 * b1 * p11
             invS = 1.0 / max(S, 1e-9)
@@ -116,9 +124,13 @@ class MPCTrackDriver(UDPTrackDriver):
             k0 = invS * bpa0
             k1 = invS * bpa1
 
+            g0 = p00 * d0 + l0
+            g1 = p01 * d0 + l1
+            ff_k = -invS * b1 * g1
+
             K0[k] = k0
             K1[k] = k1
-            FF[k] = 0.0
+            FF[k] = ff_k
 
             apa00 = p00
             apa01 = p00 * a01 + p01
@@ -127,23 +139,153 @@ class MPCTrackDriver(UDPTrackDriver):
             np00 = q0 + apa00 - invS * bpa0 * bpa0
             np01 = apa01 - invS * bpa0 * bpa1
             np11 = q1 + apa11 - invS * bpa1 * bpa1
+
+            nl0 = g0 - k0 * b1 * g1
+            nl1 = a01 * g0 + g1 - k1 * b1 * g1
             p00, p01, p11 = np00, np01, np11
+            l0, l1 = nl0, nl1
 
         # Forward rollout: delta_k = arctan(L * k_seq[k]) + u_k
         ey = np.empty(H + 1, dtype=np.float64)
         epsi = np.empty(H + 1, dtype=np.float64)
         delta = np.empty(H, dtype=np.float64)
-        ey[0] = e_y0
+        ey[0] = e_y0 + (float(y_ref_seq[0]) if y_ref_seq is not None else 0.0)
         epsi[0] = e_psi0
         for k in range(H):
             vk = max(v_seq[k], 6.0)
-            u_fb = -(K0[k] * ey[k] + K1[k] * epsi[k])
+            u_fb = -(K0[k] * ey[k] + K1[k] * epsi[k]) + FF[k]
             d_ff = float(np.arctan(L * k_seq[k]))
             d_tot = float(np.clip(d_ff + u_fb, -0.45, 0.45))
             delta[k] = d_tot
-            ey[k + 1] = ey[k] + (vk * dt) * epsi[k]
+            d0 = float(y_ref_seq[k + 1] - y_ref_seq[k]) if y_ref_seq is not None else 0.0
+            ey[k + 1] = ey[k] + (vk * dt) * epsi[k] + d0
             epsi[k + 1] = epsi[k] - (vk * dt / L) * (d_tot - d_ff)
         return delta, ey, epsi
+
+    def _build_spatiotemporal_corridor(self, i0, v0, y_car_rel, v_seq, idx_seq, a_brk_max, obstacles):
+        """Construct time-varying Frenet corridor (y_ref_seq[0..H], v_obs_cap_seq[0..H-1])
+        from dynamic lead/side obstacles so MPC jointly optimizes steering and braking point.
+
+        Sign convention: y > 0 is RIGHT of racing line, y < 0 is LEFT of racing line.
+        """
+        H = self.horizon
+        dt = self.dt_mpc
+        y_ref = np.zeros(H + 1, dtype=np.float64)
+        v_cap = np.full(H, np.inf, dtype=np.float64)
+        if not obstacles:
+            return y_ref, v_cap
+
+        active = bool(obstacles.get("active", False))
+        left_occ = bool(obstacles.get("left_occ", False))
+        right_occ = bool(obstacles.get("right_occ", False))
+        if not active and not left_occ and not right_occ:
+            return y_ref, v_cap
+
+        ds0 = float(obstacles.get("ds", 80.0))
+        dy0 = float(obstacles.get("dy", 0.0))
+        v_obs0 = float(obstacles.get("v_obs", v0))
+        a_obs0 = float(obstacles.get("a_obs", 0.0))
+        pref_side = int(obstacles.get("pass_side", 0))
+
+        # Rival lateral position relative to racing line (+ = RIGHT)
+        y_obs_rel = y_car_rel + dy0
+        w_clear = 2.20  # Ego half-width + rival half-width + lateral safety buffer
+
+        # Roll out ego vs rival longitudinal positions across horizon
+        s_ego = 0.0
+        s_obs = ds0
+        v_obs = max(3.0, v_obs0)
+
+        # Evaluate feasibility of passing LEFT vs RIGHT across the closest-approach window
+        min_room_l = 9.9
+        min_room_r = 9.9
+        for k in range(H):
+            rl, rr = self.corridor_bounds_at(int(idx_seq[k]))
+            min_room_l = min(min_room_l, rl)
+            min_room_r = min(min_room_r, rr)
+
+        y_min_trk = -(max(0.4, min_room_l - 0.35))
+        y_max_trk = +(max(0.4, min_room_r - 0.35))
+        if left_occ:
+            y_min_trk = max(y_min_trk, y_car_rel - 0.15)
+        if right_occ:
+            y_max_trk = min(y_max_trk, y_car_rel + 0.15)
+
+        can_pass_l = (not left_occ) and ((y_obs_rel - w_clear) >= y_min_trk - 0.15)
+        can_pass_r = (not right_occ) and ((y_obs_rel + w_clear) <= y_max_trk + 0.15)
+
+        chosen_side = 0
+        if active:
+            if pref_side == -1 and can_pass_l:
+                chosen_side = -1
+            elif pref_side == +1 and can_pass_r:
+                chosen_side = +1
+            elif can_pass_l and can_pass_r:
+                # Pick side with more margin opposite the rival
+                chosen_side = -1 if y_obs_rel >= 0.0 else +1
+            elif can_pass_l:
+                chosen_side = -1
+            elif can_pass_r:
+                chosen_side = +1
+
+        # Target passing offset inside the safe corridor
+        y_pass_tgt = 0.0
+        if chosen_side == -1:
+            y_pass_tgt = float(np.clip(y_obs_rel - w_clear, y_min_trk, y_max_trk))
+        elif chosen_side == +1:
+            y_pass_tgt = float(np.clip(y_obs_rel + w_clear, y_min_trk, y_max_trk))
+
+        # Check if ego can physically clear rival laterally before longitudinal contact
+        # Max comfortable lateral shift rate ~ 3.2 m/s on straight, 1.8 m/s in corners
+        k_max = float(np.max(np.abs(self.kappa[idx_seq])))
+        lat_rate = 3.2 if k_max < 0.0022 else 1.8
+        lat_needed = max(0.0, abs(y_pass_tgt - y_car_rel)) if chosen_side != 0 else 9.9
+
+        for k in range(H):
+            t_k = (k + 1) * dt
+            s_ego += v_seq[k] * dt
+            v_obs_next = max(3.0, v_obs + a_obs0 * dt)
+            s_obs += 0.5 * (v_obs + v_obs_next) * dt
+            v_obs = v_obs_next
+            gap_k = s_obs - s_ego
+
+            # Track + side-blind-spot corridor at step k
+            rl_k, rr_k = self.corridor_bounds_at(int(idx_seq[k]))
+            ymin_k = -(max(0.4, rl_k - 0.35))
+            ymax_k = +(max(0.4, rr_k - 0.35))
+            if left_occ and k <= 6:
+                ymin_k = max(ymin_k, y_car_rel - 0.15)
+            if right_occ and k <= 6:
+                ymax_k = min(ymax_k, y_car_rel + 0.15)
+
+            if active:
+                # Smoothly ramp lateral corridor target into open passing lane as we approach
+                if chosen_side != 0 and (ds0 < 38.0 or gap_k < 25.0):
+                    frac = float(np.clip((38.0 - min(ds0, gap_k)) / 22.0, 0.0, 1.0))
+                    # Respect physical lateral shift speed from current position
+                    max_reach = lat_rate * t_k
+                    y_des = y_car_rel + float(np.clip(y_pass_tgt * frac - y_car_rel, -max_reach, max_reach))
+                    y_ref[k + 1] = float(np.clip(y_des, ymin_k, ymax_k))
+                else:
+                    y_ref[k + 1] = float(np.clip(y_ref[k], ymin_k, ymax_k))
+
+                # Dynamic longitudinal braking constraint: if rival is blocking our predicted lateral
+                # path at step k (cannot clear before contact, or neither side open), match rival braking!
+                lat_at_k = abs(y_ref[k + 1] - y_obs_rel)
+                closing_danger = (gap_k < 5.5) and (chosen_side == 0 or lat_at_k < 1.85)
+                in_tailgate_zone = (ds0 < 18.0) and (abs(dy0) < 1.85) and (chosen_side == 0 or (lat_needed > lat_rate * max(0.25, ds0 / max(v0 - v_obs0, 1.0))))
+                if closing_danger or in_tailgate_zone:
+                    # Safe speed to match rival's predicted speed v_obs with 3.5m bumper buffer
+                    a_safe = max(5.0, 0.85 * a_brk_max)
+                    safe_gap = max(0.0, ds0 - 3.5)
+                    v_safe = float(np.sqrt(max(0.0, v_obs * v_obs + 2.0 * a_safe * safe_gap)))
+                    v_cap[k] = min(v_cap[k], v_safe)
+            else:
+                # Only side-by-side car present: keep inside safe corridor away from occupied fender
+                y_ref[k + 1] = float(np.clip(0.0, ymin_k, ymax_k))
+
+        y_ref[0] = float(np.clip(y_ref[1] * 0.5, y_min_trk, y_max_trk)) if active else 0.0
+        return y_ref, v_cap
 
     def step(
         self,
@@ -158,6 +300,7 @@ class MPCTrackDriver(UDPTrackDriver):
         rear_slip=0.0,
         yaw_rate=0.0,
         tire_wear=0.0,
+        obstacles=None,
     ):
         """Compute joint optimal (steer, gas, brake, info) via 60 Hz receding-horizon LTV-MPC."""
         # Real-time online grip estimator (mu_hat) from measured yaw_rate vs commanded turning:
@@ -196,9 +339,19 @@ class MPCTrackDriver(UDPTrackDriver):
         room_l, room_r = self.corridor_bounds_at(i0)
         bounded_bias = float(np.clip(lat_bias_m, -max(0.0, room_l - 0.35), max(0.0, room_r - 0.35)))
 
-        # Signed Frenet errors: e_y > 0 means car is LEFT of track; e_psi > 0 means track is RIGHT of nose
+        # Signed Frenet errors: e_y_trk > 0 means car is LEFT of track; y_car_rel > 0 means car is RIGHT
         rel_x, rel_z = self.x[i0] - x, self.z[i0] - z
-        e_y = rel_x * trx + rel_z * trz + bounded_bias
+        e_y_trk = rel_x * trx + rel_z * trz
+        y_car_rel = -e_y_trk
+        use_st_obs = bool(
+            obstacles
+            and (
+                obstacles.get("active", False)
+                or obstacles.get("left_occ", False)
+                or obstacles.get("right_occ", False)
+            )
+        )
+        e_y = e_y_trk if use_st_obs else (e_y_trk + bounded_bias)
         h_dot = fx * tfx + fz * tfz
         h_cross = tfx * (-fz) + tfz * fx
         e_psi = float(np.arctan2(h_cross, h_dot))
@@ -216,12 +369,14 @@ class MPCTrackDriver(UDPTrackDriver):
         # Build horizon preview arrays starting at exact actuation-latency lookahead!
         s_lat = v0 * (self.latency_s + 0.08)
         s_off = s_lat
+        idx_seq = np.empty(H, dtype=np.int64)
         k_seq = np.empty(H, dtype=np.float64)
         v_ref_seq = np.empty(H, dtype=np.float64)
         v_seq = np.empty(H, dtype=np.float64)
         v_cur = v0
         for k in range(H):
             ik = (i0 + int(round(s_off))) % self.n
+            idx_seq[k] = ik
             k_seq[k] = float(self.kappa[ik])
             v_ref_seq[k] = float(self.v_opt[ik]) / 3.6
             v_seq[k] = v_cur
@@ -229,16 +384,26 @@ class MPCTrackDriver(UDPTrackDriver):
             v_cur = float(np.clip(0.65 * v_cur + 0.35 * v_ref_seq[k], 5.0, self.v_top_kph / 3.6))
             s_off += v_cur * dt
 
-        # Pass 1: Solve affine LTV-LQR over 0.84s horizon
-        delta_seq, ey_seq, _ = self._solve_ltv_lateral(e_y_pred, e_psi_pred, v_seq, k_seq)
-
-        # Pass 2: Friction-circle joint longitudinal coupling along predicted horizon
-        # Use local mu_map[i0] so MPC never fights v_opt's own ILC-calibrated corner grip!
         local_mu = float(self.mu_map[i0]) if self.mu_map is not None else 1.0
         eff_lat_base = max(7.5, 13.8 * self.mu * self.grip_scale * local_mu)
         aero_k = 0.0010 * self.mu * self.grip_scale * local_mu
         a_brk_max = max(5.5, 11.4 * self.mu * self.grip_scale * self.brake_scale * local_mu)
+
+        # Spatio-temporal dynamic obstacle corridor across all 12 horizon steps (0.84 s)
+        y_ref_seq = None
+        v_obs_cap = None
+        if use_st_obs:
+            y_ref_seq, v_obs_cap = self._build_spatiotemporal_corridor(
+                i0, v0, y_car_rel, v_seq, idx_seq, a_brk_max, obstacles
+            )
+
+        # Pass 1: Solve affine LTV-LQR over 0.84s horizon with time-varying obstacle corridor
+        delta_seq, ey_seq, _ = self._solve_ltv_lateral(e_y_pred, e_psi_pred, v_seq, k_seq, y_ref_seq=y_ref_seq)
+
+        # Pass 2: Friction-circle + spatio-temporal obstacle longitudinal coupling along horizon
         v_lim_seq = v_ref_seq.copy()
+        if v_obs_cap is not None:
+            v_lim_seq = np.minimum(v_lim_seq, v_obs_cap)
         for k in range(H):
             vk = v_seq[k]
             lat_lim_k = eff_lat_base + aero_k * vk * vk
@@ -269,7 +434,7 @@ class MPCTrackDriver(UDPTrackDriver):
             v_cur = float(np.clip(v_cur + a_act * dt, 5.0, self.v_top_kph / 3.6))
             s_off += v_cur * dt
 
-        delta_seq2, ey_seq2, _ = self._solve_ltv_lateral(e_y_pred, e_psi_pred, v_seq2, k_seq)
+        delta_seq2, ey_seq2, _ = self._solve_ltv_lateral(e_y_pred, e_psi_pred, v_seq2, k_seq, y_ref_seq=y_ref_seq)
         delta_0 = float(delta_seq2[0])
         self._prev_delta = 0.65 * delta_0 + 0.35 * self._prev_delta
 
@@ -324,6 +489,12 @@ class MPCTrackDriver(UDPTrackDriver):
         is_braking_zone = ((v_now_opt - v_tgt_kph) >= 2.5) or ((v_now_opt - v_40m_opt) >= 12.0)
         if v_lim_seq[0] < v_ref_seq[0] * 0.99:
             v_tgt_kph = min(v_tgt_kph, float(v_lim_seq[0]) * 3.6)
+        if v_obs_cap is not None:
+            v_obs_near = float(np.min(v_obs_cap[:3]))
+            if np.isfinite(v_obs_near):
+                v_tgt_kph = min(v_tgt_kph, v_obs_near * 3.6)
+                if v_obs_near < v0 - 1.5:
+                    is_braking_zone = True
 
         dv = float(v_kph) - v_tgt_kph
         if dv <= 0.0:

@@ -69,6 +69,47 @@ class TestMPCDriver(unittest.TestCase):
         self.assertGreater(steer, 0)   # Must countersteer RIGHT (+), overcoming left turn-in!
         self.assertEqual(gas, 0)       # Must cut throttle to 0 during severe spinout!
 
+    def test_spatiotemporal_mpc_passes_open_side_respecting_blind_spot(self):
+        s = np.arange(0, 600, dtype=np.float64)
+        x = np.zeros_like(s)
+        z = s.copy()
+        kappa = np.zeros_like(s)
+        drv = MPCTrackDriver(s, x, z, kappa, v_top_kph=310.0, mu=0.95)
+        obs = {
+            "active": True,
+            "ds": 14.0,
+            "dy": 0.2,
+            "v_obs": 45.0,
+            "a_obs": -2.0,
+            "left_occ": True,
+            "right_occ": False,
+            "pass_side": 0,
+        }
+        steer, gas, brake, _ = drv.step(0.0, 50.0, 0.0, 68.0, 245.0, obstacles=obs)
+        self.assertGreater(steer, 0)  # Left blind-spot occupied -> must steer RIGHT (+) into open corridor!
+
+    def test_spatiotemporal_mpc_brakes_early_for_braking_rival_when_boxed_in(self):
+        s = np.arange(0, 600, dtype=np.float64)
+        x = np.zeros_like(s)
+        z = s.copy()
+        kappa = np.zeros_like(s)
+        drv = MPCTrackDriver(s, x, z, kappa, v_top_kph=310.0, mu=0.95)
+        # Straight track (v_opt wants 310 km/h), but rival 10m ahead is braking hard and both sides are occupied
+        obs = {
+            "active": True,
+            "ds": 10.0,
+            "dy": 0.0,
+            "v_obs": 35.0,
+            "a_obs": -8.0,
+            "left_occ": True,
+            "right_occ": True,
+            "pass_side": 0,
+        }
+        _, gas, brake, info = drv.step(0.0, 50.0, 0.0, 65.0, 234.0, obstacles=obs)
+        self.assertEqual(gas, 0)
+        self.assertGreaterEqual(brake, 135)
+        self.assertLess(info["v_tgt"], 220.0)
+
 
 if __name__ == "__main__":
     unittest.main()

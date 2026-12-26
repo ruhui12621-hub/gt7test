@@ -228,6 +228,22 @@ class TrafficMPC:
         self.last_ttc = 9.9
         self._streak = 0
         self._draft_t = 0.0
+        self._obs_v_ms = None
+        self._obs_a_ms2 = 0.0
+        self._last_obs_state = {
+            "active": False,
+            "ds": 80.0,
+            "dy": 0.0,
+            "v_obs": 60.0,
+            "a_obs": 0.0,
+            "left_occ": False,
+            "right_occ": False,
+            "pass_side": 0,
+        }
+
+    def obstacle_state(self):
+        """Return latest estimated Frenet obstacle kinematics for spatio-temporal MPC."""
+        return dict(self._last_obs_state)
 
     def step(
         self,
@@ -284,6 +300,53 @@ class TrafficMPC:
             self.evade_m = min(0.0, self.evade_m + 6.0 * dt)
         if right_occ and self.evade_m > 0.0:
             self.evade_m = max(0.0, self.evade_m - 6.0 * dt)
+
+        # Estimate physical Frenet relative kinematics (ds, dy, v_obs, a_obs) for spatio-temporal MPC
+        v_ego_ms = max(float(v_kph) / 3.6, 5.0)
+        fx_px = 680.0
+        car_w_m = 1.95
+        if car is not None and abs(car.x) < 210 and car.width >= 35:
+            dist_center = (fx_px * car_w_m) / max(float(car.width), 25.0)
+            obs_ds = float(np.clip(dist_center - 4.2, 0.5, 85.0))
+            obs_dy = float(np.clip(float(car.x) * dist_center / fx_px, -4.5, 4.5))
+            if self.prev_w is not None and (t - self.last_seen_t) < 0.6:
+                raw_dw = (car.width - self.prev_w) / max(t - self.last_seen_t, 0.05)
+                dw_est = 0.65 * self.dw_dt + 0.35 * raw_dw
+            else:
+                dw_est = self.dw_dt
+            v_close = float(np.clip((fx_px * car_w_m / max(float(car.width) ** 2, 625.0)) * dw_est, -25.0, 45.0))
+            v_obs_now = float(np.clip(v_ego_ms - v_close, 4.0, 95.0))
+            if self._obs_v_ms is None:
+                self._obs_v_ms = v_obs_now
+                self._obs_a_ms2 = -4.0 if abs(kappa_ahead) > 0.0035 else 0.0
+            else:
+                inst_a = (v_obs_now - self._obs_v_ms) / max(dt, 0.04)
+                self._obs_a_ms2 = float(np.clip(0.75 * self._obs_a_ms2 + 0.25 * inst_a, -11.5, 3.0))
+                self._obs_v_ms = 0.65 * self._obs_v_ms + 0.35 * v_obs_now
+            self._last_obs_state = {
+                "active": True,
+                "ds": obs_ds,
+                "dy": obs_dy,
+                "v_obs": float(self._obs_v_ms),
+                "a_obs": float(self._obs_a_ms2),
+                "left_occ": bool(left_occ),
+                "right_occ": bool(right_occ),
+                "pass_side": int(self.evade_side),
+            }
+        else:
+            if t - self.last_seen_t > 0.55:
+                self._obs_v_ms = None
+                self._obs_a_ms2 = 0.0
+            self._last_obs_state = {
+                "active": False,
+                "ds": 85.0,
+                "dy": 0.0,
+                "v_obs": v_ego_ms,
+                "a_obs": 0.0,
+                "left_occ": bool(left_occ),
+                "right_occ": bool(right_occ),
+                "pass_side": 0,
+            }
 
         on_straight = (v_kph >= 185.0) and (abs(kappa_cur) < 0.0018)
         high_speed = v_kph >= 255.0
@@ -369,6 +432,7 @@ class TrafficMPC:
 
                 if best_side != 0:
                     self.evade_side = best_side
+                    self._last_obs_state["pass_side"] = int(best_side)
                     self.mode = "pass_fast"
                     # Track-bounded smooth lateral offset: strictly respects corridor room on chosen side
                     side_room = (room_left_m if best_side == -1 else room_right_m) - 0.35

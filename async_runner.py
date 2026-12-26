@@ -129,6 +129,14 @@ class VisionSnapshot:
     rem_time_s: float = -1.0
     frame_seq: int = 0
     ts: float = 0.0
+    obs_active: bool = False
+    obs_ds: float = 85.0
+    obs_dy: float = 0.0
+    obs_v_ms: float = 60.0
+    obs_a_ms2: float = 0.0
+    obs_left_occ: bool = False
+    obs_right_occ: bool = False
+    obs_pass_side: int = 0
 
 
 class _VisionProcessor:
@@ -212,6 +220,11 @@ class _VisionProcessor:
             cv2.imwrite(str(self.save_dir / f"v_{self._save_idx:04d}.jpg"), im)
             self._save_idx += 1
 
+        obs_st = (
+            self.traffic_mpc.obstacle_state()
+            if (self.traffic_mpc is not None and hasattr(self.traffic_mpc, "obstacle_state"))
+            else {}
+        )
         return VisionSnapshot(
             lat_bias_m=float(lat_bias),
             gas_cap=int(gas_cap),
@@ -226,6 +239,14 @@ class _VisionProcessor:
             rem_time_s=float(self._rem_time_s),
             frame_seq=int(seq),
             ts=float(t),
+            obs_active=bool(obs_st.get("active", False)),
+            obs_ds=float(obs_st.get("ds", 85.0)),
+            obs_dy=float(obs_st.get("dy", 0.0)),
+            obs_v_ms=float(obs_st.get("v_obs", 60.0)),
+            obs_a_ms2=float(obs_st.get("a_obs", 0.0)),
+            obs_left_occ=bool(obs_st.get("left_occ", False)),
+            obs_right_occ=bool(obs_st.get("right_occ", False)),
+            obs_pass_side=int(obs_st.get("pass_side", 0)),
         )
 
 
@@ -285,6 +306,13 @@ def _vision_process_main(nav_buf, snap_num, snap_mode, snap_mfd, stop_ev, save_d
             snap_num[8] = snap.rem_time_s
             snap_num[9] = float(snap.frame_seq)
             snap_num[10] = snap.ts
+            snap_num[11] = 1.0 if snap.obs_active else 0.0
+            snap_num[12] = snap.obs_ds
+            snap_num[13] = snap.obs_dy
+            snap_num[14] = snap.obs_v_ms
+            snap_num[15] = snap.obs_a_ms2
+            snap_num[16] = float((1 if snap.obs_left_occ else 0) | (2 if snap.obs_right_occ else 0))
+            snap_num[17] = float(snap.obs_pass_side)
             snap_mode.value = mode_b
             snap_mfd.value = mfd_b
 
@@ -295,7 +323,10 @@ class ProcessVisionWorker:
     def __init__(self, save_dir=None, save_hz=1.0, video_mod_name="video"):
         self._ctx = mp.get_context("spawn")
         self._nav_buf = self._ctx.Array("d", [100.0, 0.0, 0.0, 3.2, 3.2])
-        self._snap_num = self._ctx.Array("d", [0.0, 255.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0])
+        self._snap_num = self._ctx.Array(
+            "d",
+            [0.0, 255.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, 85.0, 0.0, 60.0, 0.0, 0.0, 0.0],
+        )
         self._snap_mode = self._ctx.Array("c", 32)
         self._snap_mode.value = b"clear"
         self._snap_mfd = self._ctx.Array("c", 16)
@@ -330,6 +361,14 @@ class ProcessVisionWorker:
                 rem_time_s=float(self._snap_num[8]),
                 frame_seq=int(self._snap_num[9]),
                 ts=float(self._snap_num[10]),
+                obs_active=bool(self._snap_num[11] >= 0.5),
+                obs_ds=float(self._snap_num[12]),
+                obs_dy=float(self._snap_num[13]),
+                obs_v_ms=float(self._snap_num[14]),
+                obs_a_ms2=float(self._snap_num[15]),
+                obs_left_occ=bool(int(self._snap_num[16]) & 1),
+                obs_right_occ=bool(int(self._snap_num[16]) & 2),
+                obs_pass_side=int(self._snap_num[17]),
             )
 
     def start(self):
@@ -690,18 +729,37 @@ def run_60hz_session(
                     # Under heavy braking (last_brake >= 150), bound evasion bias to <= 1.1m so the car
                     # brakes straight and never swerves off the track edge into guardrails
                     eff_lat_bias = float(np.clip(raw_lat_bias, -1.1, 1.1)) if cmd[2] >= 150 else raw_lat_bias
+                    obs_payload = (
+                        {
+                            "active": vis.obs_active,
+                            "ds": vis.obs_ds,
+                            "dy": vis.obs_dy,
+                            "v_obs": vis.obs_v_ms,
+                            "a_obs": vis.obs_a_ms2,
+                            "left_occ": vis.obs_left_occ,
+                            "right_occ": vis.obs_right_occ,
+                            "pass_side": vis.obs_pass_side,
+                        }
+                        if (vis.bumper_cam and (vis.obs_active or vis.obs_left_occ or vis.obs_right_occ))
+                        else None
+                    )
+                    step_kwargs = {
+                        "mu": live_mu,
+                        "lat_bias_m": eff_lat_bias,
+                        "front_slip": pkt["front_slip"],
+                        "rear_slip": pkt["rear_slip"],
+                        "yaw_rate": pkt["yaw_rate"],
+                        "tire_wear": vis.tire_wear,
+                    }
+                    if use_mpc:
+                        step_kwargs["obstacles"] = obs_payload
                     s_u, g_u, b_u, u_info = udp_drv.step(
                         pkt["x"],
                         pkt["z"],
                         pkt["vx"],
                         pkt["vz"],
                         pkt["speed_kph"],
-                        mu=live_mu,
-                        lat_bias_m=eff_lat_bias,
-                        front_slip=pkt["front_slip"],
-                        rear_slip=pkt["rear_slip"],
-                        yaw_rate=pkt["yaw_rate"],
-                        tire_wear=vis.tire_wear,
+                        **step_kwargs,
                     )
                     g_u = min(g_u, raw_gas_cap)
                     if raw_brk_min > b_u:
