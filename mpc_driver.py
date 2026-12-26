@@ -287,14 +287,29 @@ class MPCTrackDriver(UDPTrackDriver):
         steer_fb = float(np.clip(d_fb_0 * ff_scale_eff, -max_fb, max_fb))
         steer_raw = steer_ff + steer_fb
 
-        # Yaw-rate oversteer damping (active when rear breaks loose > 10% slip)
+        # Active oversteer / spin-catch damping: triggers on EITHER excessive yaw-rate error
+        # (even before longitudinal rear_slip > 0.10!) OR high rear wheelspin.
+        # Uncapped authority (up to 26,000) so countersteer can truly overpower turn-in command.
+        expected_yaw = -v0 * k_seq[0]
+        yaw_err = float(yaw_rate) - expected_yaw
+        oversteer_excess = max(0.0, abs(yaw_err) - 0.28)
+        spin_severity = 0.0
         slip_stab = 0.0
-        if rear_slip > 0.10 and v_kph > 55.0 and abs(yaw_rate) > 0.12:
-            yaw_err = yaw_rate - (-v0 * k_seq[0])
-            slip_stab = float(np.clip(yaw_err * 10500.0, -9500.0, 9500.0))
+        if v_kph > 40.0 and (rear_slip > 0.10 or oversteer_excess > 0.0):
+            # Only damp when yaw_rate is in the direction of oversteer (or large spin > 0.55 rad/s)
+            if rear_slip > 0.10 or abs(yaw_rate) > 0.50:
+                gain = 16500.0 if (rear_slip > 0.16 or oversteer_excess > 0.25) else 11500.0
+                max_stab = 26000.0 if (rear_slip > 0.18 or oversteer_excess > 0.30) else 13500.0
+                slip_stab = float(np.clip(yaw_err * gain, -max_stab, max_stab))
+                spin_severity = max(
+                    min(1.0, max(0.0, float(rear_slip) - 0.14) / 0.22),
+                    min(1.0, oversteer_excess / 0.55),
+                )
         steer_tgt = float(np.clip(steer_raw + slip_stab, -31500.0, 31500.0))
-        # Steering slew-rate limiter damps instant full-opposite-lock tank-slappers
+        # Allow faster countersteer slew during active spin catch so the nose catches before full spinout
         max_ds = float(np.interp(v_kph, [60.0, 160.0, 260.0], [12000.0, 7000.0, 4200.0]))
+        if spin_severity > 0.25:
+            max_ds = max(max_ds, 18000.0)
         steer_f = self._prev_steer + float(np.clip(steer_tgt - self._prev_steer, -max_ds, max_ds))
         self._prev_steer = steer_f
         steer = int(round(steer_f))
@@ -339,19 +354,25 @@ class MPCTrackDriver(UDPTrackDriver):
                 brake = int(max(brk_floor, brake * 0.80))
             self._slip_int *= 0.85
 
-        # Closed-loop PI rear slip-ratio traction control
-        if gas > 0 and v_kph > 40.0:
-            target_slip = 0.045 if self.mu < 0.84 else 0.060
-            slip_err = max(0.0, float(rear_slip) - target_slip)
-            if slip_err > 0.0:
-                self._slip_int = min(0.45, self._slip_int + slip_err * 0.35)
+        # Closed-loop PI rear slip-ratio traction control + full throttle cut during spin catch
+        if gas > 0 and v_kph > 35.0:
+            if spin_severity >= 0.65 or float(rear_slip) >= 0.30:
+                # Severe oversteer/spinout: cut throttle to ZERO (never hold gas=75 while spinning!)
+                gas = 0
+                self._slip_int = min(0.60, self._slip_int + 0.08)
             else:
-                self._slip_int = max(0.0, self._slip_int - 0.04)
-            cut = min(0.62, slip_err * 3.2 + self._slip_int)
-            if front_slip > 0.12:
-                cut = max(cut, min(0.45, (front_slip - 0.12) * 2.4))
-            if cut > 0.02:
-                gas = int(max(75, gas * (1.0 - cut)))
+                target_slip = 0.045 if self.mu < 0.84 else 0.060
+                slip_err = max(0.0, float(rear_slip) - target_slip)
+                if slip_err > 0.0:
+                    self._slip_int = min(0.55, self._slip_int + slip_err * 0.40)
+                else:
+                    self._slip_int = max(0.0, self._slip_int - 0.04)
+                cut = min(0.85, slip_err * 3.5 + self._slip_int + 0.55 * spin_severity)
+                if front_slip > 0.12:
+                    cut = max(cut, min(0.50, (front_slip - 0.12) * 2.4))
+                if cut > 0.02:
+                    gas_floor = 0 if (spin_severity > 0.25 or float(rear_slip) > 0.18) else 55
+                    gas = int(max(gas_floor, gas * (1.0 - cut)))
         else:
             self._slip_int *= 0.80
 

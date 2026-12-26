@@ -56,6 +56,19 @@ class TestMPCDriver(unittest.TestCase):
         self.assertEqual(res["off_track_steps"], 0)
         self.assertLess(res["lap_time_s"], 275.0)
 
+    def test_severe_oversteer_countersteers_and_cuts_throttle_to_zero(self):
+        # Gentle left corner (kappa = -0.004) where the car is spinning wildly left (yaw_rate = +1.25, rear_slip = 0.35)
+        s = np.arange(0, 500, dtype=np.float64)
+        x = np.zeros_like(s)
+        z = s.copy()
+        kappa = np.full_like(s, -0.004)
+        drv = MPCTrackDriver(s, x, z, kappa, v_top_kph=300.0, mu=0.95)
+        # Prime _prev_steer at left turn-in, then inject severe left spinout
+        drv.step(0.0, 50.0, 0.0, 25.0, 90.0)
+        steer, gas, brake, _ = drv.step(0.0, 52.0, 0.0, 25.0, 90.0, front_slip=0.25, rear_slip=0.35, yaw_rate=1.25)
+        self.assertGreater(steer, 0)   # Must countersteer RIGHT (+), overcoming left turn-in!
+        self.assertEqual(gas, 0)       # Must cut throttle to 0 during severe spinout!
+
 
 if __name__ == "__main__":
     unittest.main()

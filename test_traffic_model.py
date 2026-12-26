@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 import torch
 
-from traffic_model import Car, TrafficMPC, TrafficNet, corridor_clearance, detect_road_obstacle, preprocess_frame
+from traffic_model import Car, TrafficMPC, TrafficNet, corridor_clearance, detect_road_obstacle, detect_side_proximity, preprocess_frame
 
 
 def _asphalt_frame():
@@ -112,6 +112,33 @@ class TrafficModelTest(unittest.TestCase):
         self.assertEqual(mode, "blocked")
         self.assertEqual(gas, 0)
         self.assertGreaterEqual(brk, 200)
+
+    def test_detect_road_obstacle_survives_red_braking_zone(self):
+        im = _asphalt_frame()
+        # Paint bright red GT7 braking-zone assist across lower road below the car
+        im[325:360, 280:680] = (20, 25, 210)
+        # Draw a rival car centered at x=0 (cols 450..510): dark shadow at y=295..320 + taillights above at y=282..293
+        im[295:320, 450:510] = (12, 12, 12)
+        im[282:293, 455:470] = (10, 15, 220)
+        im[282:293, 490:505] = (10, 15, 220)
+        car = detect_road_obstacle(im)
+        self.assertIsNotNone(car)
+        self.assertLess(abs(car.x), 30.0)
+
+    def test_side_proximity_blocks_evasion_into_occupied_fender(self):
+        im = _asphalt_frame()
+        # Paint a vivid yellow side-by-side car occupying the left fender (x=0..160)
+        im[265:385, 0:155] = (10, 210, 230)
+        l_occ, r_occ = detect_side_proximity(im)
+        self.assertTrue(l_occ)
+        self.assertFalse(r_occ)
+        mpc = TrafficMPC(detector=None)
+        # Rival ahead is slightly to the RIGHT (+30) — normally MPC would pass LEFT (-1),
+        # but with left fender occupied it MUST pass RIGHT (+1) instead of swerving into the side car!
+        mpc.step(0.0, im, v_kph=220.0, kappa_cur=0.0, fallback_car=Car(30.0, 130))
+        lat, _, _, mode = mpc.step(0.1, im, v_kph=220.0, kappa_cur=0.0, fallback_car=Car(30.0, 130))
+        self.assertEqual(mode, "pass_fast")
+        self.assertGreater(lat, 0.0)
 
 
 if __name__ == "__main__":

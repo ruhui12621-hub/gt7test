@@ -87,7 +87,10 @@ def detect_road_obstacle(frame):
     r = roi[:, :, 2].astype(np.int16)
     hi = np.maximum(np.maximum(b, g), r)
     lo = np.minimum(np.minimum(b, g), r)
-    asphalt = ((hi - lo) < 26) & (lo > 28) & (hi < 185)
+    # Treat both neutral gray asphalt AND GT7 red braking-zone assist overlay as valid road surface
+    # so heavy braking zones never blind the obstacle detector!
+    red_zone = (r - g > 35) & (r - b > 35) & (r > 90)
+    asphalt = (((hi - lo) < 26) & (lo > 28) & (hi < 185)) | red_zone
     if float(asphalt[70:, 60:460].mean()) < 0.35:
         return None
 
@@ -121,29 +124,67 @@ def detect_road_obstacle(frame):
                 low_dark = float(dark[20:85, i:j].sum()) / max(w, 1)
                 if abs(cx) <= 145.0 and low_dark >= 3.0:
                     d_rows = np.nonzero(dark[15:85, i:j])[0] + 15
-                    t_rows = np.nonzero(tail[5:75, i:j])[0] + 5
-                    if seg_tail >= 3.0 and d_rows.size > 0 and t_rows.size > 0:
-                        # Vertical geometry invariant: under-car shadow sits ON the road
-                        # (dark_y >= 26 -> y >= 291) and BELOW the glowing red taillights (dark_y >= tail_y + 3).
+                    if d_rows.size > 0:
                         dark_y = float(d_rows.mean())
-                        tail_y = float(t_rows.mean())
-                        if dark_y >= 26.0 and dark_y >= tail_y + 3.0:
-                            sc = w + 10.0 * seg_tail + 2.0 * seg_dark
-                            if sc > best_sc:
-                                best_sc = sc
-                                best = Car(float(cx), int(round(w * 1.45)))
-                    elif w >= 80 and abs(cx) <= 135.0 and low_dark >= 5.5 and seg_non >= 26.0 and d_rows.size > 0:
-                        # Close-range daylight fallback for non-braking cars with dim taillights
-                        dark_y = float(d_rows.mean())
-                        if dark_y >= 32.0:
-                            sc = w + 2.0 * seg_dark
-                            if sc > best_sc:
-                                best_sc = sc
-                                best = Car(float(cx), int(round(w * 1.45)))
+                        # Only inspect taillight red pixels ABOVE the under-car shadow (y < dark_y - 2)
+                        # so GT7's red braking-zone assist painted on the asphalt BELOW the car
+                        # never pulls tail_y downward and falsely rejects real braking-zone cars!
+                        t_end = max(6, min(75, int(dark_y) - 2))
+                        t_rows = np.nonzero(tail[5:t_end, i:j])[0] + 5
+                        if seg_tail >= 3.0 and t_rows.size > 0:
+                            tail_y = float(t_rows.mean())
+                            if dark_y >= 26.0 and dark_y >= tail_y + 3.0:
+                                sc = w + 10.0 * seg_tail + 2.0 * seg_dark
+                                if sc > best_sc:
+                                    best_sc = sc
+                                    best = Car(float(cx), int(round(w * 1.45)))
+                        elif w >= 72 and abs(cx) <= 135.0 and low_dark >= 5.0 and seg_non >= 24.0:
+                            # Close-range daylight / braking-zone fallback for non-braking cars
+                            if dark_y >= 30.0:
+                                sc = w + 2.0 * seg_dark
+                                if sc > best_sc:
+                                    best_sc = sc
+                                    best = Car(float(cx), int(round(w * 1.45)))
             i = j
         else:
             i += 1
     return best
+
+
+def detect_side_proximity(frame):
+    """Detect side-by-side rival cars occupying left/right near-fender blind zones.
+
+    Checks both the near-edge fender regions (x=0..150 and x=810..960, y=260..390) for
+    large vivid/dark car body panels and asymmetric GT7 gauge proximity arcs.
+    Returns (left_occupied: bool, right_occupied: bool).
+    """
+    if frame is None or frame.shape[0] < 440 or frame.shape[1] < 960:
+        return False, False
+    # 1. Near-fender body panel check (catches giant side-by-side cars like v_0154.jpg)
+    def _fender_blocked(x0, x1):
+        patch = frame[265:385:2, x0:x1:2].astype(np.int16)
+        b, g, r = patch[:, :, 0], patch[:, :, 1], patch[:, :, 2]
+        hi = np.maximum(np.maximum(b, g), r)
+        lo = np.minimum(np.minimum(b, g), r)
+        sat = hi - lo
+        # Car fender fills large area with vivid paint (sat > 55) or deep wheel-well shadow (hi < 25)
+        vivid = (sat > 55) & (hi > 65)
+        deep = hi < 24
+        return float(vivid.mean()) > 0.34 or float((vivid | deep).mean()) > 0.55
+
+    left_occ = _fender_blocked(0, 160)
+    right_occ = _fender_blocked(800, 960)
+
+    # 2. Asymmetric GT7 center-gauge red proximity arc check (immune to symmetric red braking zones)
+    p_l = frame[390:435, 388:412].astype(np.int16)
+    p_r = frame[390:435, 548:572].astype(np.int16)
+    red_l = int(((p_l[:, :, 2] > 180) & (p_l[:, :, 2] - p_l[:, :, 1] > 100) & (p_l[:, :, 2] - p_l[:, :, 0] > 100)).sum())
+    red_r = int(((p_r[:, :, 2] > 180) & (p_r[:, :, 2] - p_r[:, :, 1] > 100) & (p_r[:, :, 2] - p_r[:, :, 0] > 100)).sum())
+    if red_l >= 28 and red_l > red_r * 3 + 20:
+        left_occ = True
+    if red_r >= 28 and red_r > red_l * 3 + 20:
+        right_occ = True
+    return left_occ, right_occ
 
 
 class TrafficDetector:
@@ -221,12 +262,28 @@ class TrafficMPC:
                 car = obs
                 prob = 0.90
                 obs_confirmed = True
+            else:
+                # Fallback to floating GT7 driver nameplate pill (catches cars in red braking zones
+                # or unusual lighting when under-car shadow is obscured)
+                from traffic import observe_nameplate_car
+                np_car = observe_nameplate_car(frame)
+                if np_car is not None and abs(np_car.x) < 165:
+                    car = Car(float(np_car.x), int(np_car.width))
+                    prob = 0.86
+                    obs_confirmed = True
         if car is None and fallback_car is not None:
             car = fallback_car
             prob = max(prob, 0.85)
             obs_confirmed = True
         self.last_prob = prob
         self.last_car = car
+
+        # Side-by-side blind-spot guard: never swerve into a car occupying our left/right fender!
+        left_occ, right_occ = detect_side_proximity(frame)
+        if left_occ and self.evade_m < 0.0:
+            self.evade_m = min(0.0, self.evade_m + 6.0 * dt)
+        if right_occ and self.evade_m > 0.0:
+            self.evade_m = max(0.0, self.evade_m - 6.0 * dt)
 
         on_straight = (v_kph >= 185.0) and (abs(kappa_cur) < 0.0018)
         high_speed = v_kph >= 255.0
@@ -278,6 +335,8 @@ class TrafficMPC:
                 # On straights/grid launch (white start-box lines), 0.58 avoids unnecessary 'blocked' slams
                 min_clr = 0.58 if abs(kappa_cur) < 0.002 else 0.70
                 def _score(side, clr):
+                    if (side == -1 and left_occ) or (side == +1 and right_occ):
+                        return -1.0
                     room = room_left_m if side == -1 else room_right_m
                     if clr < min_clr or room < 1.0:
                         return -1.0
