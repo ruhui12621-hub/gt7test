@@ -92,6 +92,7 @@ class _AsyncDriverSender:
 import cv2
 import numpy as np
 
+from auto_ilc import ilc_update_from_samples, save_track_npz_atomic
 from camera_view import ensure_bumper_cam, is_bumper_cam
 from gt7_telemetry import GT7Telemetry
 from mfd_nav import (
@@ -527,6 +528,9 @@ def run_60hz_session(
     profile_path=None,
     use_mpc=True,
     stop_on_overtaken=False,
+    auto_ilc_loop=False,
+    max_ilc_laps=0,
+    ilc_min_samples=1200,
     menu_mod=None,
     video_mod=None,
     tel_obj=None,
@@ -616,6 +620,9 @@ def run_60hz_session(
 
     auto_total_laps = (total_laps <= 0)
     eff_total_laps = 7 if auto_total_laps else int(total_laps)
+    if auto_ilc_loop:
+        one_lap = False
+        auto_strategy = False
     race_plan = plan_race_stints(fuel_per_lap, total_laps=eff_total_laps) if auto_strategy else None
     if race_plan is not None:
         print("AUTO_STRATEGY:", race_plan["summary"], flush=True)
@@ -661,6 +668,10 @@ def run_60hz_session(
     best_cand_since = None
     overtaken_since = None
     overtaken_info = None
+    ilc_lap_buf = []
+    ilc_cur_lap = None
+    ilc_lap_t0 = None
+    ilc_history = []
     t0 = time.monotonic()
     dt_target = 1.0 / 60.0
     next_tick = t0
@@ -674,7 +685,7 @@ def run_60hz_session(
                 writer.writerow([
                     "t", "s_m", "x", "z", "vx", "vz", "speed_kph", "yaw_rate",
                     "front_slip", "rear_slip", "steer", "gas", "brake", "lat_err",
-                    "mu", "fuel_pct", "tire_wear", "wetness", "mpc_mode", "lap", "car_id",
+                    "mu", "fuel_pct", "tire_wear", "wetness", "mpc_mode", "lap", "car_id", "y",
                 ])
                 while True:
                     drive_btn_ok = sender.supports_button
@@ -992,6 +1003,64 @@ def run_60hz_session(
                             best_cand = None
                             overtaken_since = None
 
+                    # Unattended Time-Trial Auto-ILC lap-to-lap hot-reload loop
+                    if auto_ilc_loop and not auto_pit_active:
+                        pkt_lap = int(pkt.get("lap", 0))
+                        if ilc_cur_lap is None and pkt_lap >= 1:
+                            ilc_cur_lap = pkt_lap
+                            ilc_lap_t0 = t
+                        if ilc_cur_lap is not None:
+                            if pkt_lap > ilc_cur_lap and len(ilc_lap_buf) >= int(ilc_min_samples):
+                                lap_dt = t - (ilc_lap_t0 if ilc_lap_t0 is not None else t0)
+                                mu_new, y_new, slope_new, st = ilc_update_from_samples(
+                                    udp_drv.s,
+                                    udp_drv.mu_map,
+                                    ilc_lap_buf,
+                                    y_old=udp_drv.y,
+                                    slope_old=udp_drv.slope,
+                                )
+                                udp_drv.update_mu_map(mu_new, y=y_new, slope=slope_new)
+                                save_track_npz_atomic(track_map, mu_new, y=y_new, slope=slope_new)
+                                rec = {
+                                    "lap": len(ilc_history) + 1,
+                                    "tel_lap": ilc_cur_lap,
+                                    "lap_time_s": round(float(lap_dt), 2),
+                                    "est_s": round(float(udp_drv.lap_time_est), 2),
+                                    **st,
+                                }
+                                ilc_history.append(rec)
+                                print(
+                                    f"AUTO_ILC_LAP lap={rec['lap']} time={rec['lap_time_s']:.2f}s "
+                                    f"up={rec['segments_up']} dn={rec['segments_down']} hold={rec['segments_hold']} "
+                                    f"max_err={rec['max_lat_m']:.2f}m slope3d={rec['learned_3d_slope']} est={rec['est_s']:.2f}s",
+                                    flush=True,
+                                )
+                                ilc_lap_buf.clear()
+                                ilc_cur_lap = pkt_lap
+                                ilc_lap_t0 = t
+                                if max_ilc_laps > 0 and len(ilc_history) >= int(max_ilc_laps):
+                                    print(f"AUTO_ILC_DONE max_laps={max_ilc_laps}", flush=True)
+                                    break
+                                if (
+                                    len(ilc_history) >= 3
+                                    and ilc_history[-1]["segments_down"] == 0
+                                    and ilc_history[-2]["segments_down"] == 0
+                                    and abs(ilc_history[-1]["lap_time_s"] - ilc_history[-2]["lap_time_s"]) < 0.25
+                                ):
+                                    print(f"AUTO_ILC_CONVERGED laps={len(ilc_history)}", flush=True)
+                                    break
+                            else:
+                                ilc_lap_buf.append((
+                                    float(s_m),
+                                    float(u_info["dist_err"]),
+                                    float(abs(cmd[0])),
+                                    float(pkt.get("front_slip", 0.0)),
+                                    float(pkt.get("rear_slip", 0.0)),
+                                    float(cmd[2]),
+                                    float(pkt.get("speed_kph", 0.0)),
+                                    float(pkt.get("y", 0.0)),
+                                ))
+
                     # Lap-complete detection with grid-start protection
                     if grid_wait is None:
                         grid_wait = bool(s_m > 13000)
@@ -1021,6 +1090,7 @@ def run_60hz_session(
                         cmd[0], cmd[1], cmd[2], f"{u_info['dist_err']:.3f}",
                         f"{live_mu:.3f}", f"{pkt['fuel_pct']:.2f}", f"{vis.tire_wear:.3f}",
                         f"{vis.wetness:.3f}", vis.mpc_mode, pkt["lap"], pkt["car_id"],
+                        f"{pkt.get('y', 0.0):.3f}",
                     ])
                     if ticks % 120 == 0:
                         cf.flush()
@@ -1069,6 +1139,7 @@ def run_60hz_session(
         "csv_path": csv_path,
         "pit_handover": pit_handover,
         "overtaken": overtaken_info,
+        "ilc_history": ilc_history,
     }
 
 
@@ -1095,6 +1166,8 @@ if __name__ == "__main__":
     p.add_argument("--profile", type=Path, default=None)
     p.add_argument("--stanley", action="store_true", help="Use legacy Stanley controller instead of default 60Hz LTV-MPC")
     p.add_argument("--stop-on-overtaken", action="store_true", help="Pause immediately whenever overtaken (for root-cause audit)")
+    p.add_argument("--auto-ilc-loop", action="store_true", help="Unattended continuous Time-Trial Auto-ILC with live lap-to-lap mu_map & 3D slope hot-reload")
+    p.add_argument("--max-ilc-laps", type=int, default=0, help="Stop --auto-ilc-loop after N completed laps (0 = run until convergence or --seconds)")
     a = p.parse_args()
     run_60hz_session(
         a.session, a.track_map, telemetry_ip=a.telemetry, seconds=a.seconds,
@@ -1104,5 +1177,6 @@ if __name__ == "__main__":
         auto_strategy=a.auto_strategy, fuel_per_lap=a.fuel_per_lap,
         total_laps=a.total_laps, pit_in=a.pit_in, pit_laps_left=a.pit_laps_left,
         pit_tire_taps=a.pit_tire_taps, profile_path=a.profile, use_mpc=not a.stanley,
-        stop_on_overtaken=a.stop_on_overtaken,
+        stop_on_overtaken=a.stop_on_overtaken, auto_ilc_loop=a.auto_ilc_loop,
+        max_ilc_laps=a.max_ilc_laps,
     )

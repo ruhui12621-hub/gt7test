@@ -35,6 +35,12 @@ Never optimize purely from aggregate lap times or CSV averages. After every comp
    - When diagnosing race-craft or pace drops, run `async_runner.py` with `--stop-on-overtaken`.
    - As soon as top-left GT7 rank (`read_race_rank`) drops (`cur_rank > best_rank`) continuously for `>= 1.0 s`, the runner prints `OVERTAKEN_STOP` and automatically pauses GT7 so you can immediately inspect the preceding 5 seconds of 60 Hz telemetry + `v_*.jpg` frames, diagnose the exact root cause, and fix it.
    - **Auto-Restart Rule**: Once the overtake root cause is fixed, unit-tested, and pushed, **immediately click Retry (`right` -> `cross`) and restart the race with `--stop-on-overtaken`** without waiting to ask the user.
+6. **Unattended Time-Trial Auto-ILC (`--auto-ilc-loop`)**:
+   - To tune `mu_map` and auto-learn 3D track elevation/slope `y(s), slope(s)` with zero human intervention, enter GT7 Time Trial (empty track) and run:
+     ```powershell
+     python async_runner.py <session_dir> --track-map track_udp_r34_ilc.npz --profile profiles/car_210_r34.json --auto-ilc-loop --max-ilc-laps 10 --seconds 3600
+     ```
+   - At every lap crossing, the runner runs 4-signal ILC (`lat_err`, `abs_steer`, `front_slip`, `rear_slip`), learns 3D `y(s)` / `slope(s)` from UDP, hot-reloads `udp_drv.update_mu_map()` in `< 2 ms`, and atomically persists the upgraded `.npz` until convergence.
 
 ## 3. Non-Negotiable Safety & Architecture Invariants
 - **Self-Healing Bumper Cam (`async_runner.py`)**:

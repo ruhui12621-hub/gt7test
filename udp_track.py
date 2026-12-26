@@ -61,6 +61,20 @@ def build_1m_track(xs, zs, vs_kph, step_m=1.0, smooth_win=9):
     return s_grid, xg, zg, kappa, vg
 
 
+def compute_slope_from_elevation(s_grid, y_grid, smooth_win=25):
+    """Compute smooth longitudinal road grade sin(theta) = dy/ds (+ uphill, - downhill)."""
+    s_arr = np.asarray(s_grid, dtype=np.float64)
+    y_arr = np.asarray(y_grid, dtype=np.float64)
+    if len(s_arr) < 3 or len(y_arr) != len(s_arr):
+        return np.zeros_like(s_arr, dtype=np.float64)
+    win = max(3, int(smooth_win) | 1)
+    k = np.ones(win, dtype=np.float64) / win
+    y_s = np.convolve(np.pad(y_arr, win // 2, mode="edge"), k, mode="valid")
+    ds = float(s_arr[1] - s_arr[0]) if len(s_arr) > 1 else 1.0
+    grade = np.gradient(y_s, max(ds, 1e-3))
+    return np.clip(grade, -0.18, 0.18)
+
+
 def solve_min_time_profile(
     s_grid,
     kappa,
@@ -72,8 +86,18 @@ def solve_min_time_profile(
     a_acc_0=9.5,
     kappa_scale=1.0,
     mu_map=None,
+    slope=None,
+    steer_scale_fn=None,
+    max_steer_cmd=27500.0,
+    wheelbase_m=2.8,
 ):
-    """Classic backward-forward minimum-time speed profile v*(s) in km/h."""
+    """Classic backward-forward minimum-time speed profile v*(s) in km/h.
+
+    Optionally incorporates:
+      - 3D longitudinal road grade `slope(s) = dy/ds` (+ uphill, - downhill) via g * sin(theta)
+      - DualSense speed-sensitive steering saturation limit `steer_scale_fn(v_kph)` so the
+        planned speed never demands more steering authority than `max_steer_cmd`.
+    """
     n = len(s_grid)
     ds = float(s_grid[1] - s_grid[0])
     v_top = v_top_kph / 3.6
@@ -82,24 +106,54 @@ def solve_min_time_profile(
         mm = np.ones(n, dtype=np.float64)
     else:
         mm = np.asarray(mu_map, dtype=np.float64)
+    if slope is None:
+        sl = np.zeros(n, dtype=np.float64)
+    else:
+        sl = np.clip(np.asarray(slope, dtype=np.float64), -0.18, 0.18)
 
     # 1. Steady-state cornering speed limit with aero downforce:
     #    v^2 * |k| <= (a_lat_base + aero_lat_k * v^2) * mm
     denom = np.maximum(absk - aero_lat_k * mm, 1e-6)
     v_lim = np.minimum(v_top, np.sqrt((a_lat_base * mm) / denom))
 
-    # 2. Backward braking pass
+    # 1b. Optional DualSense steering-saturation speed limit:
+    #     arctan(wheelbase_m * |k|) * steer_scale_fn(v_kph) <= max_steer_cmd
+    if steer_scale_fn is not None and max_steer_cmd > 0:
+        delta_req = np.arctan(wheelbase_m * absk)
+        # Evaluate only on curved points where steering could plausibly saturate
+        curved = np.nonzero(delta_req > 1e-4)[0]
+        if len(curved) > 0:
+            v_lo = np.full(len(curved), 8.0, dtype=np.float64)
+            v_hi = v_lim[curved].copy()
+            d_c = delta_req[curved]
+            # Check which points actually exceed max_steer_cmd at v_hi
+            scale_hi = np.array([float(steer_scale_fn(v * 3.6)) for v in v_hi], dtype=np.float64)
+            need = (d_c * scale_hi) > max_steer_cmd
+            if np.any(need):
+                idx_need = curved[need]
+                lo = v_lo[need]
+                hi = v_hi[need]
+                dn = d_c[need]
+                for _ in range(8):
+                    mid = 0.5 * (lo + hi)
+                    sc_mid = np.array([float(steer_scale_fn(v * 3.6)) for v in mid], dtype=np.float64)
+                    over = (dn * sc_mid) > max_steer_cmd
+                    hi = np.where(over, mid, hi)
+                    lo = np.where(over, lo, mid)
+                v_lim[idx_need] = np.minimum(v_lim[idx_need], lo)
+
+    # 2. Backward braking pass (gravity helps uphill braking, hurts downhill braking)
     v_b = v_lim.copy()
     for i in range(n - 2, -1, -1):
         vn = v_b[i + 1]
-        a_brk = (a_brk_base + aero_brk_k * vn * vn) * mm[i]
+        a_brk = max(2.0, (a_brk_base + aero_brk_k * vn * vn) * mm[i] + 9.81 * sl[i])
         v_b[i] = min(v_b[i], np.sqrt(vn * vn + 2.0 * a_brk * ds))
 
-    # 3. Forward acceleration pass (power-limited drag curve approaching v_top)
+    # 3. Forward acceleration pass (power-limited drag curve + gravity grade)
     v_f = v_b.copy()
     for i in range(n - 1):
         vc = v_f[i]
-        a_acc = max(0.25, a_acc_0 * max(0.0, 1.0 - (vc / v_top) ** 1.8))
+        a_acc = max(0.25, a_acc_0 * max(0.0, 1.0 - (vc / v_top) ** 1.8) - 9.81 * sl[i])
         v_f[i + 1] = min(v_f[i + 1], np.sqrt(vc * vc + 2.0 * a_acc * ds))
 
     lap_time_s = float(np.sum(ds / np.maximum(v_f, 1.0)))

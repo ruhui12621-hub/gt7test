@@ -176,6 +176,43 @@ class TestAsyncRunner(unittest.TestCase):
                 if str(td) in sys.path:
                     sys.path.remove(str(td))
 
+    def test_auto_ilc_loop_hot_reloads_and_persists_3d_slope(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            s = np.arange(0, 600, dtype=np.float64)
+            tmap = td / "ilc_track.npz"
+            np.savez(tmap, s=s, x=s, z=np.zeros_like(s), kappa=np.full_like(s, 0.002), mu_map=np.full_like(s, 0.95))
+
+            class _TwoLapTel:
+                def __init__(self):
+                    self.k = 0
+                def poll(self):
+                    self.k += 1
+                    lap = 1 if self.k <= 40 else 2
+                    si = float((self.k * 12) % 580)
+                    return {
+                        "x": si, "y": 15.0 - 0.04 * si, "z": 0.2, "vx": 40.0, "vz": 0.0,
+                        "speed_kph": 144.0, "yaw_rate": 0.0, "front_slip": -0.02, "rear_slip": 0.02,
+                        "fuel_pct": 95.0, "lap": lap, "car_id": 210, "on_track": True, "paused": False,
+                    }
+
+            res = run_60hz_session(
+                td / "ilc_sess",
+                tmap,
+                seconds=1.2,
+                auto_ilc_loop=True,
+                max_ilc_laps=1,
+                ilc_min_samples=35,
+                menu_mod=_DummyMenu(),
+                video_mod=_DummyVideo(),
+                tel_obj=_TwoLapTel(),
+            )
+            self.assertEqual(len(res["ilc_history"]), 1)
+            self.assertTrue(res["ilc_history"][0]["learned_3d_slope"])
+            with np.load(tmap) as loaded:
+                self.assertIn("y", loaded.files)
+                self.assertIn("slope", loaded.files)
+
 
 if __name__ == "__main__":
     unittest.main()

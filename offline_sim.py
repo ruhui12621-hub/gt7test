@@ -324,6 +324,228 @@ def simulate_lap(
     }
 
 
+@dataclass
+class RivalCar:
+    """Synthetic AI rival car moving along the track in Frenet coordinates."""
+
+    s0: float
+    d_lat: float = 0.0
+    pace_scale: float = 0.85
+    v_cap_kph: float = 255.0
+
+
+def simulate_traffic_scenario(
+    driver,
+    ref_track_npz,
+    rivals,
+    params=None,
+    dt=0.05,
+    start_idx=0,
+    start_v_kph=160.0,
+    s_target_m=1500.0,
+    max_time_s=90.0,
+):
+    """Run MPCTrackDriver in closed loop against multiple moving rivals in Frenet coordinates.
+
+    Feeds exact ground-truth Spatio-Temporal obstacle payloads `(ds, dy, v_obs, a_obs,
+    left_occ, right_occ, pass_side)` into `driver.step(..., obstacles=...)` and counts
+    collisions, completed overtakes, and off-track steps in < 1 s on CPU.
+    """
+    if params is None:
+        params = VehicleParams()
+    ref = np.load(ref_track_npz)
+    rx_ref, rz_ref = ref["x"], ref["z"]
+    n_ref = len(rx_ref)
+
+    dx0 = float(rx_ref[(start_idx + 3) % n_ref] - rx_ref[start_idx])
+    dz0 = float(rz_ref[(start_idx + 3) % n_ref] - rz_ref[start_idx])
+    dn0 = max(float(np.hypot(dx0, dz0)), 1e-6)
+    x = float(rx_ref[start_idx])
+    z = float(rz_ref[start_idx])
+    psi = float(np.arctan2(dx0, dz0))
+    v = float(start_v_kph) / 3.6
+
+    driver.idx = None
+    delay_steps = max(1, int(round(params.latency_s / dt)))
+    cmd_q = deque([(0, 0, 0)] * delay_steps, maxlen=delay_steps)
+    v_top = params.v_top_kph / 3.6
+
+    # Rival dynamic states: [s_m, d_lat, v_ms, a_ms2, started_ahead, overtaken]
+    r_states = []
+    v_opt_ref = np.asarray(driver.v_opt, dtype=np.float64)
+    for rv in rivals:
+        s_init = float(rv.s0) % n_ref
+        v_init = min(float(rv.v_cap_kph), float(v_opt_ref[int(s_init) % len(v_opt_ref)]) * float(rv.pace_scale)) / 3.6
+        ds0 = (s_init - float(start_idx)) % n_ref
+        if ds0 > n_ref * 0.5:
+            ds0 -= n_ref
+        r_states.append([s_init, float(rv.d_lat), max(v_init, 8.0), 0.0, ds0 > 0.0, False, float(rv.pace_scale), float(rv.v_cap_kph)])
+
+    t = 0.0
+    s_prog = 0.0
+    prev_i = start_idx
+    ref_idx = start_idx
+    collisions = 0
+    in_collision = set()
+    off_track_steps = 0
+    vs, errs_ref = [], []
+    completed = False
+
+    while t < max_time_s:
+        fx, fz = float(np.sin(psi)), float(np.cos(psi))
+        vx, vz = v * fx, v * fz
+
+        # Signed lateral position of ego relative to reference line (+ = right)
+        i_prev = (ref_idx - 2) % n_ref
+        i_next = (ref_idx + 4) % n_ref
+        tdx, tdz = rx_ref[i_next] - rx_ref[i_prev], rz_ref[i_next] - rz_ref[i_prev]
+        tdn = max(float(np.hypot(tdx, tdz)), 1e-6)
+        trx, trz = -tdz / tdn, tdx / tdn
+        ego_d = (x - rx_ref[ref_idx]) * trx + (z - rz_ref[ref_idx]) * trz
+
+        # Build Spatio-Temporal obstacle payload from nearest rival + side proximity
+        left_occ = False
+        right_occ = False
+        best_ahead = None
+        for r_idx, rs in enumerate(r_states):
+            ds_r = (rs[0] - float(ref_idx)) % n_ref
+            if ds_r > n_ref * 0.5:
+                ds_r -= n_ref
+            dy_r = rs[1] - ego_d  # + = rival is to ego's RIGHT
+            if -8.0 <= ds_r <= 14.0:
+                if -4.0 <= dy_r <= -0.8:
+                    left_occ = True
+                if 0.8 <= dy_r <= 4.0:
+                    right_occ = True
+            # Physical collision check
+            if abs(ds_r) < 4.4 and abs(dy_r) < 1.80:
+                if r_idx not in in_collision:
+                    collisions += 1
+                    in_collision.add(r_idx)
+            else:
+                in_collision.discard(r_idx)
+            # Overtake completion check
+            if rs[4] and not rs[5] and ds_r < -6.0:
+                rs[5] = True
+            if 0.5 <= ds_r <= 90.0 and abs(dy_r) <= 3.5:
+                if best_ahead is None or ds_r < best_ahead[0]:
+                    best_ahead = (ds_r, dy_r, rs[2], rs[3], rs[1])
+
+        obs_payload = None
+        if best_ahead is not None or left_occ or right_occ:
+            room_l, room_r = driver.corridor_bounds_at(ref_idx) if hasattr(driver, "corridor_bounds_at") else (3.2, 3.2)
+            pass_side = 0
+            if best_ahead is not None:
+                ds_a, dy_a, v_a, a_a, r_dlat = best_ahead
+                # Choose open passing side with more track room and no side car
+                can_l = (not left_occ) and (room_l >= 1.8)
+                can_r = (not right_occ) and (room_r >= 1.8)
+                if can_l and can_r:
+                    pass_side = -1 if (r_dlat >= 0.0) else 1
+                elif can_l:
+                    pass_side = -1
+                elif can_r:
+                    pass_side = 1
+                obs_payload = {
+                    "active": True,
+                    "ds": float(ds_a),
+                    "dy": float(dy_a),
+                    "v_obs": float(v_a),
+                    "a_obs": float(a_a),
+                    "left_occ": bool(left_occ),
+                    "right_occ": bool(right_occ),
+                    "pass_side": int(pass_side),
+                }
+            else:
+                obs_payload = {
+                    "active": False,
+                    "ds": 99.0,
+                    "dy": 0.0,
+                    "v_obs": float(v),
+                    "a_obs": 0.0,
+                    "left_occ": bool(left_occ),
+                    "right_occ": bool(right_occ),
+                    "pass_side": 0,
+                }
+
+        step_kw = {"obstacles": obs_payload} if hasattr(driver, "_build_spatiotemporal_corridor") else {}
+        steer_cmd, gas_cmd, brk_cmd, _ = driver.step(x, z, vx, vz, v * 3.6, **step_kw)
+
+        steer_act, gas_act, brk_act = cmd_q[0]
+        cmd_q.append((steer_cmd, gas_cmd, brk_cmd))
+
+        if params.steer_v_knots and params.steer_s_knots:
+            eff_scale = float(np.interp(v * 3.6, params.steer_v_knots, params.steer_s_knots))
+        else:
+            eff_scale = gt7_steer_scale(v * 3.6) if params.use_gt7_steer_curve else params.steer_scale_const
+        delta = float(steer_act) / eff_scale
+        yaw_des = -(v / params.wheelbase_m) * float(np.tan(np.clip(delta, -0.55, 0.55)))
+        a_lat_max = params.a_lat_base + params.aero_lat_k * v * v
+        if abs(steer_act) >= 30500:
+            a_lat_max *= 0.90
+        max_yaw = a_lat_max / max(v, 2.0)
+        yaw_rate = float(np.clip(yaw_des, -max_yaw, max_yaw))
+        lat_usage = min(1.0, abs(yaw_rate * v) / max(a_lat_max, 1e-3))
+        long_avail = float(np.sqrt(max(0.15, 1.0 - 0.65 * lat_usage * lat_usage)))
+
+        if brk_act > 0:
+            a_long = -(params.a_brk_base + params.aero_brk_k * v * v) * (brk_act / 255.0) * long_avail
+        elif gas_act > 0:
+            if params.acc_v_knots and params.acc_a_knots:
+                a_acc = float(np.interp(v * 3.6, params.acc_v_knots, params.acc_a_knots))
+            else:
+                a_acc = gt7_accel(v * 3.6, profile=params.accel_profile) if params.use_gt7_accel_curve else params.a_acc_0
+            a_long = a_acc * (gas_act / 255.0) * long_avail
+        else:
+            a_long = -0.4 - 0.0004 * v * v
+
+        psi += yaw_rate * dt
+        v = float(np.clip(v + a_long * dt, 1.0, v_top))
+        x += v * float(np.sin(psi)) * dt
+        z += v * float(np.cos(psi)) * dt
+
+        # Advance rivals along reference speed profile
+        for rs in r_states:
+            si = int(rs[0]) % len(v_opt_ref)
+            v_des = min(rs[7], float(v_opt_ref[si]) * rs[6]) / 3.6
+            a_r = float(np.clip((v_des - rs[2]) / 0.6, -9.5, 4.8))
+            rs[2] = float(np.clip(rs[2] + a_r * dt, 5.0, rs[7] / 3.6))
+            rs[3] = a_r
+            rs[0] = (rs[0] + rs[2] * dt) % n_ref
+
+        t += dt
+        offs = np.arange(-25, 86)
+        cand = (ref_idx + offs) % n_ref
+        d_ref = np.hypot(rx_ref[cand] - x, rz_ref[cand] - z)
+        best_k = int(np.argmin(d_ref))
+        ref_idx = int(cand[best_k])
+        e_ref = float(d_ref[best_k])
+        if e_ref > params.corridor_half_w_m:
+            off_track_steps += 1
+
+        ds_step = (ref_idx - prev_i) % n_ref
+        if ds_step < 500:
+            s_prog += ds_step
+        prev_i = ref_idx
+        vs.append(v * 3.6)
+        errs_ref.append(e_ref)
+
+        if s_prog >= float(s_target_m):
+            completed = True
+            break
+
+    return {
+        "completed": completed,
+        "time_s": round(float(t), 2),
+        "s_prog": round(float(s_prog), 1),
+        "collisions": int(collisions),
+        "overtakes_completed": int(sum(1 for rs in r_states if rs[5])),
+        "off_track_steps": int(off_track_steps),
+        "v_mean": round(float(np.mean(vs)), 1) if vs else 0.0,
+        "max_err_ref": round(float(np.max(errs_ref)), 2) if errs_ref else 0.0,
+    }
+
+
 if __name__ == "__main__":
     from udp_driver import UDPTrackDriver
 

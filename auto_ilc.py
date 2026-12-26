@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from udp_driver import UDPTrackDriver
+from udp_track import compute_slope_from_elevation
 from vehicle_id import load_session_telemetry
 
 # Hard Le Mans safety caps (never exceeded by automated ILC)
@@ -23,6 +24,117 @@ HARD_MU_CAPS = (
     (12100.0, 12500.0, 0.84), # Maison Blanche
     (13180.0, 13480.0, 0.72), # Ford Chicane 2 red sausage curbs
 )
+
+
+def ilc_update_from_samples(
+    s_map,
+    mu_old,
+    samples,
+    seg_len_m=30.0,
+    gain_up=0.025,
+    gain_dn=0.045,
+    mu_min=0.72,
+    mu_max=1.14,
+    y_old=None,
+    slope_old=None,
+):
+    """In-memory 4-signal Auto-ILC update + automatic 3D elevation/slope learning.
+
+    `samples` is an (N, 8) array or sequence of tuples:
+      (s_m, lat_err_m, abs_steer, front_slip, rear_slip, brake, speed_kph, y_m)
+    Returns `(mu_new, y_new, slope_new, stats)`.
+    """
+    s = np.asarray(s_map, dtype=np.float64)
+    arr = np.asarray(samples, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] < 30 or arr.shape[1] < 7:
+        raise ValueError("Need at least 30 samples with >= 7 columns for ILC update")
+
+    mu_new = np.ones_like(s, dtype=np.float64) if mu_old is None else np.asarray(mu_old, dtype=np.float64).copy()
+    s_samples = arr[:, 0]
+    lat_samples = np.abs(arr[:, 1])
+    steer_samples = np.abs(arr[:, 2])
+    fslip_samples = arr[:, 3]
+    rslip_samples = arr[:, 4]
+
+    n_up, n_dn, n_hold = 0, 0, 0
+    s_max = float(s[-1])
+    edges = np.arange(0.0, s_max + seg_len_m, seg_len_m)
+    for a, b in zip(edges[:-1], edges[1:]):
+        m_samp = (s_samples >= a) & (s_samples < b)
+        if m_samp.sum() < 2:
+            continue
+        max_lat = float(lat_samples[m_samp].max())
+        max_steer = float(steer_samples[m_samp].max())
+        min_fslip = float(fslip_samples[m_samp].min())
+        max_rslip = float(rslip_samples[m_samp].max())
+
+        m_track = (s >= a) & (s < b)
+        wide_err = max_lat > 2.0
+        steer_sat = (max_steer >= 29500.0) and (max_lat > 1.35)
+        slip_err = (min_fslip < -0.18) or (max_rslip > 0.22)
+
+        if wide_err or steer_sat or slip_err:
+            cut = gain_dn if wide_err else 0.78 * gain_dn
+            mu_new[m_track] *= (1.0 - cut)
+            m_pre = (s >= max(0.0, a - 90.0)) & (s < a)
+            mu_new[m_pre] *= (1.0 - 0.65 * cut)
+            n_dn += 1
+        elif max_lat < 1.05 and max_steer < 26000.0 and min_fslip > -0.12 and max_rslip < 0.14:
+            mu_new[m_track] *= (1.0 + gain_up)
+            n_up += 1
+        else:
+            n_hold += 1
+
+    mu_new = np.clip(mu_new, mu_min, mu_max)
+    kernel = np.ones(35, dtype=np.float64) / 35.0
+    mu_new = np.convolve(np.pad(mu_new, 17, mode="edge"), kernel, mode="valid")
+    for s0, s1, cap in HARD_MU_CAPS:
+        m = (s >= s0) & (s <= s1)
+        mu_new[m] = np.minimum(mu_new[m], cap)
+
+    # Automatic 3D elevation y(s) and road grade slope(s) learning from live UDP y
+    y_new = y_old
+    slope_new = slope_old
+    learned_3d = False
+    if arr.shape[1] >= 8:
+        y_samp = arr[:, 7]
+        if float(np.ptp(y_samp)) > 0.5:
+            order = np.argsort(s_samples)
+            s_ord = s_samples[order]
+            y_ord = y_samp[order]
+            y_lap = np.interp(s, s_ord, y_ord)
+            if y_old is not None and len(y_old) == len(s):
+                y_new = 0.5 * np.asarray(y_old, dtype=np.float64) + 0.5 * y_lap
+            else:
+                y_new = y_lap
+            slope_new = compute_slope_from_elevation(s, y_new)
+            learned_3d = True
+
+    stats = {
+        "segments_up": n_up,
+        "segments_down": n_dn,
+        "segments_hold": n_hold,
+        "max_lat_m": round(float(lat_samples.max()), 2),
+        "learned_3d_slope": learned_3d,
+    }
+    return mu_new, y_new, slope_new, stats
+
+
+def save_track_npz_atomic(track_npz, mu_map, y=None, slope=None, out_npz=None):
+    """Persist updated mu_map (and optional 3D y/slope) to a track .npz file safely."""
+    src = Path(track_npz)
+    with np.load(src) as f:
+        d = {k: f[k] for k in f.files}
+    d["mu_map"] = np.asarray(mu_map, dtype=np.float64)
+    if y is not None and len(y) == len(d["s"]):
+        d["y"] = np.asarray(y, dtype=np.float64)
+    if slope is not None and len(slope) == len(d["s"]):
+        d["slope"] = np.asarray(slope, dtype=np.float64)
+    target = Path(out_npz) if out_npz is not None else src
+    tmp = target.with_name(target.stem + ".tmp.npz")
+    np.savez(tmp, **d)
+    tmp.replace(target)
+    return target
 
 
 def ilc_update_track_map(

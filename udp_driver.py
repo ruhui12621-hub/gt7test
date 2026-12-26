@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from udp_track import build_1m_track, load_udp_lap, solve_min_time_profile
+from udp_track import build_1m_track, compute_slope_from_elevation, load_udp_lap, solve_min_time_profile
 
 # Empirically measured GT7 DualSense speed-sensitive steering scale from 3,838
 # real PS5 UDP samples (50-265 km/h).
@@ -48,10 +48,13 @@ class UDPTrackDriver:
         brake_scale=1.0,
         steer_scale=1.0,
         mu_map=None,
+        y=None,
+        slope=None,
         steer_v_knots=None,
         steer_s_knots=None,
         speed_caps=None,
         latency_s=0.16,
+        max_steer_cmd=32500.0,
     ):
         self.s = np.asarray(s, dtype=np.float64)
         self.x = np.asarray(x, dtype=np.float64)
@@ -59,20 +62,30 @@ class UDPTrackDriver:
         self.kappa = np.asarray(kappa, dtype=np.float64)
         self.n = len(self.s)
         self.mu_map = None if mu_map is None else np.asarray(mu_map, dtype=np.float64)
+        self.y = None if y is None else np.asarray(y, dtype=np.float64)
+        if slope is not None:
+            self.slope = np.asarray(slope, dtype=np.float64)
+        elif self.y is not None and len(self.y) == self.n:
+            self.slope = compute_slope_from_elevation(self.s, self.y)
+        else:
+            self.slope = None
         self.v_top_kph = float(v_top_kph)
         self.grip_scale = float(grip_scale)
         self.brake_scale = float(brake_scale)
         self.steer_scale = float(steer_scale)
         self.steer_v_knots = None if steer_v_knots is None else np.asarray(steer_v_knots, dtype=np.float64)
-        self.steer_s_knots = None if steer_s_knots is None else np.asarray(steer_s_knots, dtype=np.float64)
+        self.steer_s_knots = None if steer_s_knots is not None else None
+        if steer_s_knots is not None:
+            self.steer_s_knots = np.asarray(steer_s_knots, dtype=np.float64)
         self.speed_caps = self.SPEED_CAPS if speed_caps is None else tuple(speed_caps)
         self.latency_s = float(np.clip(latency_s, 0.08, 0.30))
+        self.max_steer_cmd = float(max_steer_cmd)
         self.mu = float(mu)
         self.idx = None
         self.v_opt = None
         self.lap_time_est = 0.0
         self._slip_int = 0.0
-        self.set_mu(self.mu)
+        self.set_mu(self.mu, force=True)
 
     def _steer_scale_at(self, v_kph):
         if self.steer_v_knots is not None and self.steer_s_knots is not None:
@@ -81,14 +94,28 @@ class UDPTrackDriver:
 
     @classmethod
     def from_npz(cls, npz_path, **kwargs):
-        d = np.load(npz_path)
-        mu_map = d["mu_map"] if "mu_map" in d.files else None
-        return cls(d["s"], d["x"], d["z"], d["kappa"], mu_map=mu_map, **kwargs)
+        with np.load(npz_path) as d:
+            s, x, z, kappa = d["s"].copy(), d["x"].copy(), d["z"].copy(), d["kappa"].copy()
+            mu_map = d["mu_map"].copy() if "mu_map" in d.files else None
+            y = d["y"].copy() if "y" in d.files else None
+            slope = d["slope"].copy() if "slope" in d.files else None
+        return cls(s, x, z, kappa, mu_map=mu_map, y=y, slope=slope, **kwargs)
 
-    def set_mu(self, mu):
+    def update_mu_map(self, mu_map, y=None, slope=None):
+        """Hot-reload mu_map (and optional 3D elevation/slope) live between laps (< 2 ms)."""
+        self.mu_map = np.asarray(mu_map, dtype=np.float64)
+        if y is not None and len(y) == self.n:
+            self.y = np.asarray(y, dtype=np.float64)
+        if slope is not None and len(slope) == self.n:
+            self.slope = np.asarray(slope, dtype=np.float64)
+        elif y is not None and len(y) == self.n:
+            self.slope = compute_slope_from_elevation(self.s, self.y)
+        self.set_mu(self.mu, force=True)
+
+    def set_mu(self, mu, force=False):
         """Recompute optimal speed profile v*(s) when track wetness/mu changes."""
         mu = float(np.clip(mu, 0.45, 1.15))
-        if self.v_opt is not None and abs(mu - self.mu) < 0.015:
+        if not force and self.v_opt is not None and abs(mu - self.mu) < 0.015:
             return
         self.mu = mu
         # Smooth wet-weather stability margin starting at mu < 0.90 (fixes w=0.30-0.45 transitional overshoots)
@@ -110,6 +137,9 @@ class UDPTrackDriver:
             aero_brk_k=0.00045 * eff * self.brake_scale * wet_brk,
             a_acc_0=9.5 * min(1.0, eff + 0.15),
             mu_map=self.mu_map,
+            slope=self.slope,
+            steer_scale_fn=self._steer_scale_at,
+            max_steer_cmd=self.max_steer_cmd,
         )
         self._apply_speed_caps()
 

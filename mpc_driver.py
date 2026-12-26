@@ -50,9 +50,12 @@ class MPCTrackDriver(UDPTrackDriver):
 
     @classmethod
     def from_npz(cls, npz_path, **kwargs):
-        d = np.load(npz_path)
-        mu_map = d["mu_map"] if "mu_map" in d.files else None
-        return cls(d["s"], d["x"], d["z"], d["kappa"], mu_map=mu_map, **kwargs)
+        with np.load(npz_path) as d:
+            s, x, z, kappa = d["s"].copy(), d["x"].copy(), d["z"].copy(), d["kappa"].copy()
+            mu_map = d["mu_map"].copy() if "mu_map" in d.files else None
+            y = d["y"].copy() if "y" in d.files else None
+            slope = d["slope"].copy() if "slope" in d.files else None
+        return cls(s, x, z, kappa, mu_map=mu_map, y=y, slope=slope, **kwargs)
 
     def _accel_max_at(self, v_kph):
         if self.acc_v_knots is not None and self.acc_a_knots is not None:
