@@ -1038,7 +1038,7 @@ def run_60hz_session(
                                     else udp_drv.mu_map.copy()
                                 )
                                 m_bad = (udp_drv.s >= max(0.0, ilc_prev_s - 200.0)) & (udp_drv.s <= min(float(udp_drv.s[-1]), ilc_prev_s + 80.0))
-                                mu_fix[m_bad] = np.clip(mu_fix[m_bad] * 0.86, 0.52, 1.14)
+                                mu_fix[m_bad] = np.clip(mu_fix[m_bad] * 0.86, 0.25, 1.14)
                                 udp_drv.update_mu_map(mu_fix)
                                 save_track_npz_atomic(track_map, mu_fix, y=udp_drv.y, slope=udp_drv.slope)
                                 print(

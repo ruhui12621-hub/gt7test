@@ -33,7 +33,7 @@ def ilc_update_from_samples(
     seg_len_m=30.0,
     gain_up=0.025,
     gain_dn=0.045,
-    mu_min=0.72,
+    mu_min=0.35,
     mu_max=1.14,
     y_old=None,
     slope_old=None,
@@ -144,7 +144,7 @@ def ilc_update_track_map(
     seg_len_m=50.0,
     gain_up=0.025,
     gain_dn=0.045,
-    mu_min=0.72,
+    mu_min=0.35,
     mu_max=1.14,
 ):
     """Update mu_map(s) from one completed lap and return summary stats."""
