@@ -228,18 +228,19 @@ class MPCTrackDriver(UDPTrackDriver):
             elif can_pass_r:
                 chosen_side = +1
 
-        # Target passing offset inside the safe corridor
+        # Target passing offset inside the safe corridor (cap corner deviation <= 2.1m so we never drift 4m wide!)
+        k_max = float(np.max(np.abs(self.kappa[idx_seq])))
+        max_dev = 2.4 if k_max < 0.0022 else 1.85
         y_pass_tgt = 0.0
         if chosen_side == -1:
-            y_pass_tgt = float(np.clip(y_obs_rel - w_clear, y_min_trk, y_max_trk))
+            y_pass_tgt = float(np.clip(y_obs_rel - w_clear, max(y_min_trk, -max_dev), min(y_max_trk, max_dev)))
         elif chosen_side == +1:
-            y_pass_tgt = float(np.clip(y_obs_rel + w_clear, y_min_trk, y_max_trk))
+            y_pass_tgt = float(np.clip(y_obs_rel + w_clear, max(y_min_trk, -max_dev), min(y_max_trk, max_dev)))
 
         # Check if ego can physically clear rival laterally before longitudinal contact
-        # Max comfortable lateral shift rate ~ 3.2 m/s on straight, 1.8 m/s in corners
-        k_max = float(np.max(np.abs(self.kappa[idx_seq])))
-        lat_rate = 3.2 if k_max < 0.0022 else 1.8
+        lat_rate = 3.2 if k_max < 0.0022 else 2.0
         lat_needed = max(0.0, abs(y_pass_tgt - y_car_rel)) if chosen_side != 0 else 9.9
+        v_closing = max(0.0, v0 - v_obs0)
 
         for k in range(H):
             t_k = (k + 1) * dt
@@ -251,8 +252,8 @@ class MPCTrackDriver(UDPTrackDriver):
 
             # Track + side-blind-spot corridor at step k
             rl_k, rr_k = self.corridor_bounds_at(int(idx_seq[k]))
-            ymin_k = -(max(0.4, rl_k - 0.35))
-            ymax_k = +(max(0.4, rr_k - 0.35))
+            ymin_k = max(-(max(0.4, rl_k - 0.35)), -max_dev)
+            ymax_k = min(+(max(0.4, rr_k - 0.35)), +max_dev)
             if left_occ and k <= 6:
                 ymin_k = max(ymin_k, y_car_rel - 0.15)
             if right_occ and k <= 6:
@@ -269,15 +270,15 @@ class MPCTrackDriver(UDPTrackDriver):
                 else:
                     y_ref[k + 1] = float(np.clip(y_ref[k], ymin_k, ymax_k))
 
-                # Dynamic longitudinal braking constraint: if rival is blocking our predicted lateral
-                # path at step k (cannot clear before contact, or neither side open), match rival braking!
+                # Dynamic longitudinal braking constraint: ONLY brake when truly boxed in (chosen_side == 0)
+                # OR genuinely closing fast at close range without enough time to clear laterally!
                 lat_at_k = abs(y_ref[k + 1] - y_obs_rel)
-                closing_danger = (gap_k < 5.5) and (chosen_side == 0 or lat_at_k < 1.85)
-                in_tailgate_zone = (ds0 < 18.0) and (abs(dy0) < 1.85) and (chosen_side == 0 or (lat_needed > lat_rate * max(0.25, ds0 / max(v0 - v_obs0, 1.0))))
-                if closing_danger or in_tailgate_zone:
-                    # Safe speed to match rival's predicted speed v_obs with 3.5m bumper buffer
-                    a_safe = max(5.0, 0.85 * a_brk_max)
-                    safe_gap = max(0.0, ds0 - 3.5)
+                boxed_in_danger = (chosen_side == 0) and (gap_k < 6.0 or (ds0 < 14.0 and v_closing > 3.0))
+                imminent_overlap = (gap_k < 2.8) and (lat_at_k < 1.65) and (v_closing > 4.0 or ds0 < 6.0)
+                if boxed_in_danger or imminent_overlap:
+                    # Safe speed to match rival's predicted speed v_obs with 3.0m bumper buffer
+                    a_safe = max(6.0, 0.90 * a_brk_max)
+                    safe_gap = max(0.0, ds0 - 3.0)
                     v_safe = float(np.sqrt(max(0.0, v_obs * v_obs + 2.0 * a_safe * safe_gap)))
                     v_cap[k] = min(v_cap[k], v_safe)
             else:
