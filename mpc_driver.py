@@ -510,7 +510,10 @@ class MPCTrackDriver(UDPTrackDriver):
         else:
             gas = 0
             if is_braking_zone:
-                brake = int(np.clip(135.0 + dv * 16.0, 135, 255))
+                if abs(k0) < 0.0022:
+                    brake = int(np.clip(160.0 + dv * 22.0, 160, 255))
+                else:
+                    brake = int(np.clip(135.0 + dv * 16.0, 135, 255))
             else:
                 brake = int(np.clip(45.0 + (dv - 3.0) * 18.0, 45, 255))
             # Friction-circle Trail-Braking coupled to MPC delta_0 — ONLY inside actual corners,
