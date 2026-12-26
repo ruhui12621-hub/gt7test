@@ -19,10 +19,10 @@ from vehicle_id import load_session_telemetry
 
 # Hard Le Mans safety caps (never exceeded by automated ILC; 3D slope now handles downhill grade)
 HARD_MU_CAPS = (
-    (7500.0, 8050.0, 0.94),   # Mulsanne downhill heavy braking
-    (9750.0, 10150.0, 0.95),  # Arnage
-    (12100.0, 12500.0, 0.93), # Maison Blanche
-    (13180.0, 13480.0, 0.72), # Ford Chicane 2 red sausage curbs
+    (7500.0, 8050.0, 1.12),   # Mulsanne downhill heavy braking
+    (9750.0, 10150.0, 1.12),  # Arnage
+    (12100.0, 12500.0, 1.10), # Maison Blanche
+    (13180.0, 13480.0, 0.50), # Ford Chicane 2 strict Time-Trial anti-reset cap
 )
 
 
@@ -32,9 +32,10 @@ def ilc_update_from_samples(
     samples,
     seg_len_m=30.0,
     gain_up=0.025,
+    gain_up_fast=0.060,
     gain_dn=0.045,
     mu_min=0.35,
-    mu_max=1.24,
+    mu_max=1.45,
     y_old=None,
     slope_old=None,
 ):
@@ -79,6 +80,9 @@ def ilc_update_from_samples(
             m_pre = (s >= max(0.0, a - 90.0)) & (s < a)
             mu_new[m_pre] *= (1.0 - 0.65 * cut)
             n_dn += 1
+        elif max_lat < 0.80 and max_steer < 24500.0 and min_fslip > -0.10 and max_rslip < 0.12:
+            mu_new[m_track] *= (1.0 + gain_up_fast)
+            n_up += 1
         elif max_lat < 1.05 and max_steer < 26000.0 and min_fslip > -0.12 and max_rslip < 0.14:
             mu_new[m_track] *= (1.0 + gain_up)
             n_up += 1

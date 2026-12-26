@@ -1049,7 +1049,13 @@ def run_60hz_session(
                         # Detect lap crossing via start/finish s_m wrap-around (Time Trial) OR pkt_lap++
                         s_wrapped = (ilc_prev_s is not None) and (ilc_prev_s > 11500.0) and (float(s_m) < 2000.0)
                         lap_inc = (ilc_cur_lap is not None) and (pkt_lap > ilc_cur_lap)
-                        if (s_wrapped or lap_inc) and len(ilc_lap_buf) >= int(ilc_min_samples):
+                        buf_s_span = (
+                            (max(x[0] for x in ilc_lap_buf) - min(x[0] for x in ilc_lap_buf))
+                            if len(ilc_lap_buf) >= int(ilc_min_samples)
+                            else 0.0
+                        )
+                        full_lap_covered = buf_s_span >= 0.70 * float(udp_drv.s[-1])
+                        if (s_wrapped or lap_inc) and full_lap_covered:
                             lap_dt = t - (ilc_lap_t0 if ilc_lap_t0 is not None else t0)
                             mu_new, y_new, slope_new, st = ilc_update_from_samples(
                                 udp_drv.s,
