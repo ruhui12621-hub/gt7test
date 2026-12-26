@@ -64,13 +64,21 @@ def preprocess_frame(frame):
 
 
 def corridor_clearance(frame, side):
-    """Continuous asphalt openness score in [0, 1] for passing corridor on side (-1=left, +1=right)."""
-    x = 480 + int(side) * 115
-    patch = frame[301:348:2, max(0, x - 65) : min(960, x + 65) : 2]
-    if patch.size == 0:
-        return 0.0
-    hi, lo = patch.max(axis=2), patch.min(axis=2)
-    return float(((hi - lo < 38) & (lo > 20) & (hi < 210)).mean())
+    """Continuous asphalt openness score in [0, 1] for passing corridor on side (-1=left, +1=right).
+
+    Uses lo > 58 so dark/black rival cars (glossy gray paint 25..55) are NEVER mistaken for open
+    asphalt, and blends near (115 px) + outer (205 px) passing lanes to spot multi-car walls.
+    """
+    scores = []
+    for off in (115, 205):
+        x = 480 + int(side) * off
+        patch = frame[301:348:2, max(0, x - 60) : min(960, x + 60) : 2]
+        if patch.size == 0:
+            scores.append(0.0)
+            continue
+        hi, lo = patch.max(axis=2), patch.min(axis=2)
+        scores.append(float(((hi - lo < 34) & (lo > 55) & (hi < 205)).mean()))
+    return 0.65 * scores[0] + 0.35 * scores[1]
 
 
 def detect_road_obstacle(frame):
