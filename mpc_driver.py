@@ -234,7 +234,7 @@ class MPCTrackDriver(UDPTrackDriver):
         k_max = float(np.max(np.abs(self.kappa[idx_seq])))
         v_drop_ahd = v0 - float(self.v_opt[int(idx_seq[-1])]) / 3.6
         in_heavy_brake = v_drop_ahd > 8.0
-        max_dev = 1.05 if in_heavy_brake else (2.4 if k_max < 0.0022 else 1.85)
+        max_dev = 1.05 if in_heavy_brake else (2.05 if k_max < 0.0022 else 1.85)
         y_pass_tgt = 0.0
         if chosen_side == -1:
             y_pass_tgt = float(np.clip(y_obs_rel - w_clear, max(y_min_trk, -max_dev), min(y_max_trk, max_dev)))
@@ -278,7 +278,7 @@ class MPCTrackDriver(UDPTrackDriver):
                 # OR genuinely closing fast at close range without enough time to clear laterally!
                 lat_at_k = abs(y_ref[k + 1] - y_obs_rel)
                 boxed_in_danger = (chosen_side == 0) and (gap_k < 6.0 or (ds0 < 14.0 and v_closing > 3.0))
-                imminent_overlap = (gap_k < 2.8) and (lat_at_k < 1.65) and (v_closing > 4.0 or ds0 < 6.0)
+                imminent_overlap = (gap_k < 2.2) and (lat_at_k < 1.55) and (ds0 < 5.0)
                 if boxed_in_danger or imminent_overlap:
                     # Safe speed to match rival's predicted speed v_obs with 3.0m bumper buffer
                     a_safe = max(6.0, 0.90 * a_brk_max)
