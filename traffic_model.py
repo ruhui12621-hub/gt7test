@@ -444,6 +444,7 @@ class TrafficMPC:
                     ramp = 4.8 if abs(kappa_cur) < 0.002 else 2.4
                     self.evade_m += float(np.clip(tgt - self.evade_m, -ramp * dt, ramp * dt))
                     # Tight-hairpin yield (Arnage / Mulsanne / Chicane apexes): never dive-bomb full gas into apex rival
+                    closing_fast = (self.dw_dt > 20.0) or (self.last_ttc < 0.85)
                     if abs(kappa_cur) >= 0.006 and abs(car.x) < 115:
                         if car.width >= 185:
                             gas_cap = 0
@@ -451,9 +452,8 @@ class TrafficMPC:
                         elif car.width >= 140:
                             gas_cap = min(gas_cap, 125)
                     # Point-blank rear-end protection: ONLY brake in pass_fast when genuinely closing fast
-                    # (dw_dt > 20 px/s or TTC < 0.8s) or at literal bumper contact (w >= 245);
+                    # (dw_dt > 20 px/s or TTC < 0.85s) or at literal bumper contact (w >= 245);
                     # never slam brake=200 behind an accelerating car while pulling out to pass!
-                    closing_fast = (self.dw_dt > 20.0) or (self.last_ttc < 0.85)
                     if abs(car.x) < 110:
                         if car.width >= 245 or (closing_fast and (car.width >= 195 or (high_speed and car.width >= 165))):
                             gas_cap = 0
@@ -462,12 +462,13 @@ class TrafficMPC:
                             gas_cap = min(gas_cap, 110)
                     return self.evade_m, gas_cap, brake_min, self.mode
                 else:
-                    # Both corridors genuinely blocked! Brake proactively at high speed (never hold gas=255!)
+                    # Both corridors genuinely blocked! Brake proactively at high speed,
+                    # but at slow chicane exits (<85 kph) only brake if genuinely closing (dw_dt > 15).
                     self.mode = "blocked"
                     if obs_confirmed or prob >= 0.85:
                         brk_w = 155 if high_speed else 205
                         lift_w = 115 if high_speed else 155
-                        if car.width >= brk_w and abs(car.x) < 110:
+                        if car.width >= brk_w and abs(car.x) < 110 and (v_kph >= 85.0 or self.dw_dt > 15.0 or car.width >= 245):
                             gas_cap = 0
                             brake_min = 220
                         elif car.width >= lift_w:
