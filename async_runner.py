@@ -916,9 +916,15 @@ def run_60hz_session(
                         tgt_fm, must_pit = recommend_live_fm(pkt["fuel_pct"], s_m, laps_after, live_fpl)
                         # Allow up to FM4 with zero-blackout drive+button to unlock true 1-stop (3L+4L) + lower tire wear
                         tgt_fm = min(int(tgt_fm), 4)
+                        # Unlatch pit-in if countdown OCR later confirms this is the final lap (e.g. rem < 180s)
+                        is_final_lap_by_clock = (vis.rem_time_s >= 0.0 and vis.rem_time_s < 180.0)
+                        if auto_pit_active and (cur_lap >= eff_total_laps or is_final_lap_by_clock) and not pit_state.get("udp_pit"):
+                            auto_pit_active = False
+                            print(f"AUTO_STRATEGY_CANCEL_FINAL_LAP_PIT lap={cur_lap} rem={vis.rem_time_s:.0f}s", flush=True)
+
                         # Only trigger emergency pit when fuel is genuinely low (< 36% = ~1.25 laps),
-                        # never mid-stint with > 50% fuel and never on the final lap (cur_lap >= eff_total_laps)
-                        if must_pit and pkt["fuel_pct"] < 36.0 and cur_lap < eff_total_laps and not auto_pit_active:
+                        # never mid-stint with > 50% fuel and never on the final lap (cur_lap >= eff_total_laps or rem < 180s)
+                        if must_pit and pkt["fuel_pct"] < 36.0 and cur_lap < eff_total_laps and not is_final_lap_by_clock and not auto_pit_active:
                             auto_pit_active = True
                             auto_pit_laps_left = max(1, eff_total_laps - cur_lap)
                             print(f"AUTO_STRATEGY_EMERGENCY_PIT lap={cur_lap} fuel={pkt['fuel_pct']:.1f}%", flush=True)
