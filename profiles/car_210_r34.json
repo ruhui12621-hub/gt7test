@@ -1,8 +1,8 @@
 {
   "car_id": 210,
   "v_top_kph": 318.0,
-  "brake_scale": 0.98,
-  "brake_decel_med_ms2": 12.50,
+  "brake_scale": 1.14,
+  "brake_decel_med_ms2": 13.19,
   "grip_scale": 0.99,
   "latency_s": 0.096,
   "steer_global_mult": 1.268,
