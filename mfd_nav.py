@@ -41,7 +41,8 @@ def _extract_rank_glyphs(im):
     roi = cv2.cvtColor(im[31:48, 25:53], cv2.COLOR_BGR2GRAY).astype(np.float32)
     bg = float(np.median(roi[:2, :]))
     hi = float(roi.max())
-    if hi - bg < 30.0:
+    # Skip bright white rank-change flash animation frames (prevents 8<->3 misreads)
+    if bg > 115.0 or (hi - bg) < 45.0:
         return []
     thresh = bg + 0.48 * (hi - bg)
     mask = (roi > thresh).astype(np.uint8)
@@ -66,7 +67,7 @@ def _extract_rank_glyphs(im):
     return out
 
 
-def read_race_rank(im, templates=None, min_score=0.50):
+def read_race_rank(im, templates=None, min_score=0.68):
     """Read GT7 top-left current race position (1..20), or None if unreadable."""
     if im is None or im.size == 0:
         return None

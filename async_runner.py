@@ -657,6 +657,8 @@ def run_60hz_session(
     use_event_driven = hasattr(tel, "wait_fresh")
     last_stop_check_t = -1.0
     best_rank = None
+    best_cand = None
+    best_cand_since = None
     overtaken_since = None
     overtaken_info = None
     t0 = time.monotonic()
@@ -950,27 +952,44 @@ def run_60hz_session(
 
                     # Overtaken audit guard (--stop-on-overtaken): pause immediately for root-cause review
                     # whenever race position drops continuously for >= 1.0 s (armed past rolling start).
+                    # Require new best_rank to be held >= 0.8s so transient OCR glitches never poison best_rank.
                     if stop_on_overtaken and not auto_pit_active and on_track_elapsed >= 12.0 and vis.bumper_cam and vis.rank >= 1:
-                        if best_rank is None or vis.rank < best_rank:
-                            best_rank = int(vis.rank)
+                        if best_rank is None:
+                            if best_cand != vis.rank:
+                                best_cand = int(vis.rank)
+                                best_cand_since = t
+                            elif (t - best_cand_since) >= 0.6:
+                                best_rank = int(vis.rank)
+                                best_cand = None
+                        elif vis.rank < best_rank:
                             overtaken_since = None
+                            if (best_rank - vis.rank) <= 4:
+                                if best_cand != vis.rank:
+                                    best_cand = int(vis.rank)
+                                    best_cand_since = t
+                                elif (t - best_cand_since) >= 0.8:
+                                    best_rank = int(vis.rank)
+                                    best_cand = None
                         elif vis.rank > best_rank:
-                            if overtaken_since is None:
-                                overtaken_since = t
-                            elif (t - overtaken_since) >= 1.0:
-                                overtaken_info = {
-                                    "best_rank": int(best_rank),
-                                    "cur_rank": int(vis.rank),
-                                    "t": round(float(t), 2),
-                                    "s_m": round(float(s_m), 1),
-                                    "v_kph": round(float(pkt["speed_kph"]), 1),
-                                }
-                                print(
-                                    f"OVERTAKEN_STOP P{best_rank}->P{vis.rank} t={t:.2f}s s={s_m:.1f}m v={pkt['speed_kph']:.1f}kph",
-                                    flush=True,
-                                )
-                                break
+                            best_cand = None
+                            if (vis.rank - best_rank) <= 4:
+                                if overtaken_since is None:
+                                    overtaken_since = t
+                                elif (t - overtaken_since) >= 1.2:
+                                    overtaken_info = {
+                                        "best_rank": int(best_rank),
+                                        "cur_rank": int(vis.rank),
+                                        "t": round(float(t), 2),
+                                        "s_m": round(float(s_m), 1),
+                                        "v_kph": round(float(pkt["speed_kph"]), 1),
+                                    }
+                                    print(
+                                        f"OVERTAKEN_STOP P{best_rank}->P{vis.rank} t={t:.2f}s s={s_m:.1f}m v={pkt['speed_kph']:.1f}kph",
+                                        flush=True,
+                                    )
+                                    break
                         else:
+                            best_cand = None
                             overtaken_since = None
 
                     # Lap-complete detection with grid-start protection
