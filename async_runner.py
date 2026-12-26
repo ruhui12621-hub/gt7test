@@ -99,6 +99,7 @@ from mfd_nav import (
     detect_tire_wear,
     estimate_total_laps,
     navigate_to_fuel_map,
+    read_race_rank,
     read_remaining_time_s,
 )
 from pit_control import (
@@ -137,6 +138,7 @@ class VisionSnapshot:
     obs_left_occ: bool = False
     obs_right_occ: bool = False
     obs_pass_side: int = 0
+    rank: int = 0
 
 
 class _VisionProcessor:
@@ -155,6 +157,8 @@ class _VisionProcessor:
         self._last_hud_t = None
         self._rem_time_s = -1.0
         self._rem_buf = []
+        self._rank = 0
+        self._rank_buf = []
         self._last_save = -1.0
         self._save_idx = 0
 
@@ -215,6 +219,14 @@ class _VisionProcessor:
                 if self._rem_time_s < 0 or abs(med - self._rem_time_s) < 90.0:
                     self._rem_time_s = med
 
+        rk = read_race_rank(im)
+        if rk is not None:
+            self._rank_buf.append(int(rk))
+            if len(self._rank_buf) > 5:
+                self._rank_buf.pop(0)
+            if len(self._rank_buf) >= 3:
+                self._rank = int(round(float(np.median(self._rank_buf))))
+
         if self.save_dir is not None and self.save_hz > 0 and (t - self._last_save) >= (1.0 / self.save_hz):
             self._last_save = t
             cv2.imwrite(str(self.save_dir / f"v_{self._save_idx:04d}.jpg"), im)
@@ -247,6 +259,7 @@ class _VisionProcessor:
             obs_left_occ=bool(obs_st.get("left_occ", False)),
             obs_right_occ=bool(obs_st.get("right_occ", False)),
             obs_pass_side=int(obs_st.get("pass_side", 0)),
+            rank=int(self._rank),
         )
 
 
@@ -313,6 +326,7 @@ def _vision_process_main(nav_buf, snap_num, snap_mode, snap_mfd, stop_ev, save_d
             snap_num[15] = snap.obs_a_ms2
             snap_num[16] = float((1 if snap.obs_left_occ else 0) | (2 if snap.obs_right_occ else 0))
             snap_num[17] = float(snap.obs_pass_side)
+            snap_num[18] = float(snap.rank)
             snap_mode.value = mode_b
             snap_mfd.value = mfd_b
 
@@ -325,7 +339,7 @@ class ProcessVisionWorker:
         self._nav_buf = self._ctx.Array("d", [100.0, 0.0, 0.0, 3.2, 3.2])
         self._snap_num = self._ctx.Array(
             "d",
-            [0.0, 255.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, 85.0, 0.0, 60.0, 0.0, 0.0, 0.0],
+            [0.0, 255.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, 85.0, 0.0, 60.0, 0.0, 0.0, 0.0, 0.0],
         )
         self._snap_mode = self._ctx.Array("c", 32)
         self._snap_mode.value = b"clear"
@@ -369,6 +383,7 @@ class ProcessVisionWorker:
                 obs_left_occ=bool(int(self._snap_num[16]) & 1),
                 obs_right_occ=bool(int(self._snap_num[16]) & 2),
                 obs_pass_side=int(self._snap_num[17]),
+                rank=int(self._snap_num[18]),
             )
 
     def start(self):
@@ -511,6 +526,7 @@ def run_60hz_session(
     tire_wear_pit_thresh=0.75,
     profile_path=None,
     use_mpc=True,
+    stop_on_overtaken=False,
     menu_mod=None,
     video_mod=None,
     tel_obj=None,
@@ -640,6 +656,9 @@ def run_60hz_session(
     drive_btn_ok = None
     use_event_driven = hasattr(tel, "wait_fresh")
     last_stop_check_t = -1.0
+    best_rank = None
+    overtaken_since = None
+    overtaken_info = None
     t0 = time.monotonic()
     dt_target = 1.0 / 60.0
     next_tick = t0
@@ -929,6 +948,31 @@ def run_60hz_session(
                                 pit_handover = True
                                 break
 
+                    # Overtaken audit guard (--stop-on-overtaken): pause immediately for root-cause review
+                    # whenever race position drops continuously for >= 1.0 s (armed past rolling start).
+                    if stop_on_overtaken and not auto_pit_active and on_track_elapsed >= 12.0 and vis.bumper_cam and vis.rank >= 1:
+                        if best_rank is None or vis.rank < best_rank:
+                            best_rank = int(vis.rank)
+                            overtaken_since = None
+                        elif vis.rank > best_rank:
+                            if overtaken_since is None:
+                                overtaken_since = t
+                            elif (t - overtaken_since) >= 1.0:
+                                overtaken_info = {
+                                    "best_rank": int(best_rank),
+                                    "cur_rank": int(vis.rank),
+                                    "t": round(float(t), 2),
+                                    "s_m": round(float(s_m), 1),
+                                    "v_kph": round(float(pkt["speed_kph"]), 1),
+                                }
+                                print(
+                                    f"OVERTAKEN_STOP P{best_rank}->P{vis.rank} t={t:.2f}s s={s_m:.1f}m v={pkt['speed_kph']:.1f}kph",
+                                    flush=True,
+                                )
+                                break
+                        else:
+                            overtaken_since = None
+
                     # Lap-complete detection with grid-start protection
                     if grid_wait is None:
                         grid_wait = bool(s_m > 13000)
@@ -1000,7 +1044,13 @@ def run_60hz_session(
         elif ticks > 0:
             print("Pause request", menu_mod.press("options"), flush=True)
 
-    return {"ticks": ticks, "elapsed_s": time.monotonic() - t0, "csv_path": csv_path, "pit_handover": pit_handover}
+    return {
+        "ticks": ticks,
+        "elapsed_s": time.monotonic() - t0,
+        "csv_path": csv_path,
+        "pit_handover": pit_handover,
+        "overtaken": overtaken_info,
+    }
 
 
 if __name__ == "__main__":
@@ -1025,6 +1075,7 @@ if __name__ == "__main__":
     p.add_argument("--pit-tire-taps", type=int, default=1)
     p.add_argument("--profile", type=Path, default=None)
     p.add_argument("--stanley", action="store_true", help="Use legacy Stanley controller instead of default 60Hz LTV-MPC")
+    p.add_argument("--stop-on-overtaken", action="store_true", help="Pause immediately whenever overtaken (for root-cause audit)")
     a = p.parse_args()
     run_60hz_session(
         a.session, a.track_map, telemetry_ip=a.telemetry, seconds=a.seconds,
@@ -1034,4 +1085,5 @@ if __name__ == "__main__":
         auto_strategy=a.auto_strategy, fuel_per_lap=a.fuel_per_lap,
         total_laps=a.total_laps, pit_in=a.pit_in, pit_laps_left=a.pit_laps_left,
         pit_tire_taps=a.pit_tire_taps, profile_path=a.profile, use_mpc=not a.stanley,
+        stop_on_overtaken=a.stop_on_overtaken,
     )

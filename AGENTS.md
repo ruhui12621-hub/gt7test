@@ -31,6 +31,9 @@ Never optimize purely from aggregate lap times or CSV averages. After every comp
      - High-speed steering oscillations (`TANK_SLAPPER`) or narrow-kink wall resets (`8800–9280m`).
      - Traffic evasion misses (e.g., daylight non-braking cars with dim taillights) or wrong camera view.
 4. **Fix root causes in code/parameters first**, then run safe clean Sim-to-Real ILC (`lap_auditor.py`) on traffic-free, dry/light-damp segments only.
+5. **Overtaken Audit Mode (`--stop-on-overtaken`)**:
+   - When diagnosing race-craft or pace drops, run `async_runner.py` with `--stop-on-overtaken`.
+   - As soon as top-left GT7 rank (`read_race_rank`) drops (`cur_rank > best_rank`) continuously for `>= 1.0 s`, the runner prints `OVERTAKEN_STOP` and automatically pauses GT7 so you can immediately inspect the preceding 5 seconds of 60 Hz telemetry + `v_*.jpg` frames, diagnose the exact root cause, and fix it before resuming.
 
 ## 3. Non-Negotiable Safety & Architecture Invariants
 - **Self-Healing Bumper Cam (`async_runner.py`)**:

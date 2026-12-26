@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 
 _CLOCK_TEMPLATES = None
+_RANK_TEMPLATES = None
 _CLOCK_SLOTS = ((474, 481), (481, 488), (491, 498), (498, 505))
 
 
@@ -23,6 +24,67 @@ def _load_clock_templates():
         if p.exists():
             _CLOCK_TEMPLATES = np.load(p)
     return _CLOCK_TEMPLATES
+
+
+def _load_rank_templates():
+    global _RANK_TEMPLATES
+    if _RANK_TEMPLATES is None:
+        p = Path(__file__).with_name("rank_digits.npy")
+        if p.exists():
+            _RANK_TEMPLATES = np.load(p)
+    return _RANK_TEMPLATES
+
+
+def _extract_rank_glyphs(im):
+    if im.shape[:2] != (540, 960):
+        im = cv2.resize(im, (960, 540), interpolation=cv2.INTER_AREA)
+    roi = cv2.cvtColor(im[31:48, 25:53], cv2.COLOR_BGR2GRAY).astype(np.float32)
+    bg = float(np.median(roi[:2, :]))
+    hi = float(roi.max())
+    if hi - bg < 30.0:
+        return []
+    thresh = bg + 0.48 * (hi - bg)
+    mask = (roi > thresh).astype(np.uint8)
+    _, _, stats, _ = cv2.connectedComponentsWithStats(mask)
+    boxes = sorted([(x, y, w, h) for x, y, w, h, _ in stats[1:].tolist() if 11 <= h <= 16 and 3 <= w <= 13])
+    if not (1 <= len(boxes) <= 2):
+        return []
+    out = []
+    for x, y, w, h in boxes:
+        canvas = np.zeros((14, 10), dtype=np.float32)
+        crop = np.clip(roi[y : y + h, x : x + w] - bg, 0.0, 255.0)
+        rw = max(2, min(10, int(round(w * 14.0 / max(h, 1)))))
+        res = cv2.resize(crop, (rw, 14), interpolation=cv2.INTER_AREA)
+        ox = (10 - rw) // 2
+        canvas[:, ox : ox + rw] = res
+        canvas -= canvas.mean()
+        norm = float(np.linalg.norm(canvas))
+        if norm < 10.0:
+            return []
+        canvas /= norm
+        out.append(canvas)
+    return out
+
+
+def read_race_rank(im, templates=None, min_score=0.50):
+    """Read GT7 top-left current race position (1..20), or None if unreadable."""
+    if im is None or im.size == 0:
+        return None
+    tpl = templates if templates is not None else _load_rank_templates()
+    if tpl is None:
+        return None
+    glyphs = _extract_rank_glyphs(im)
+    if not glyphs:
+        return None
+    digits = []
+    for canvas in glyphs:
+        scores = [float((canvas * tpl[d]).sum()) for d in range(10)]
+        best = int(np.argmax(scores))
+        if scores[best] < min_score:
+            return None
+        digits.append(best)
+    val = digits[0] if len(digits) == 1 else (digits[0] * 10 + digits[1])
+    return val if 1 <= val <= 20 else None
 
 
 def read_remaining_time_s(im, templates=None, min_score=0.58):
