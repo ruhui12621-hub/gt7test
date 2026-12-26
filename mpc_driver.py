@@ -452,24 +452,23 @@ class MPCTrackDriver(UDPTrackDriver):
         steer_fb = float(np.clip(d_fb_0 * ff_scale_eff, -max_fb, max_fb))
         steer_raw = steer_ff + steer_fb
 
-        # Active oversteer / spin-catch damping: triggers on EITHER excessive yaw-rate error
-        # (even before longitudinal rear_slip > 0.10!) OR high rear wheelspin.
-        # Uncapped authority (up to 26,000) so countersteer can truly overpower turn-in command.
-        expected_yaw = -v0 * k_seq[0]
-        yaw_err = float(yaw_rate) - expected_yaw
-        oversteer_excess = max(0.0, abs(yaw_err) - 0.28)
+        # Active oversteer / spin-catch damping: compare yaw_rate against CURRENT curvature k0
+        # (and pick minimum error vs lookahead k_seq[0] so S-bend sign flips NEVER false-trigger!).
+        # Uncapped authority (up to 26,000) when truly spinning (|yaw_rate| > 0.72 or rear_slip > 0.14).
+        yaw_err_cur = float(yaw_rate) - (-v0 * k0)
+        yaw_err_ahd = float(yaw_rate) - (-v0 * k_seq[0])
+        yaw_err = yaw_err_cur if abs(yaw_err_cur) <= abs(yaw_err_ahd) else yaw_err_ahd
+        oversteer_excess = max(0.0, abs(yaw_err) - 0.35)
         spin_severity = 0.0
         slip_stab = 0.0
-        if v_kph > 40.0 and (rear_slip > 0.10 or oversteer_excess > 0.0):
-            # Only damp when yaw_rate is in the direction of oversteer (or large spin > 0.55 rad/s)
-            if rear_slip > 0.10 or abs(yaw_rate) > 0.50:
-                gain = 16500.0 if (rear_slip > 0.16 or oversteer_excess > 0.25) else 11500.0
-                max_stab = 26000.0 if (rear_slip > 0.18 or oversteer_excess > 0.30) else 13500.0
-                slip_stab = float(np.clip(yaw_err * gain, -max_stab, max_stab))
-                spin_severity = max(
-                    min(1.0, max(0.0, float(rear_slip) - 0.14) / 0.22),
-                    min(1.0, oversteer_excess / 0.55),
-                )
+        if v_kph > 40.0 and (rear_slip > 0.12 or (abs(yaw_rate) > 0.72 and oversteer_excess > 0.0)):
+            gain = 16500.0 if (rear_slip > 0.18 or abs(yaw_rate) > 0.90) else 11500.0
+            max_stab = 26000.0 if (rear_slip > 0.20 or abs(yaw_rate) > 0.95) else 13500.0
+            slip_stab = float(np.clip(yaw_err * gain, -max_stab, max_stab))
+            spin_severity = max(
+                min(1.0, max(0.0, float(rear_slip) - 0.15) / 0.22),
+                min(1.0, max(0.0, abs(yaw_rate) - 0.72) / 0.55),
+            )
         steer_tgt = float(np.clip(steer_raw + slip_stab, -31500.0, 31500.0))
         # Allow faster countersteer slew during active spin catch so the nose catches before full spinout
         max_ds = float(np.interp(v_kph, [60.0, 160.0, 260.0], [12000.0, 7000.0, 4200.0]))
