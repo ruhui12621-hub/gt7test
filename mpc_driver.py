@@ -77,6 +77,8 @@ class MPCTrackDriver(UDPTrackDriver):
                 room_l, room_r = 1.25, 3.2
             else:          # Approaching LEFT turn -> entry is on the RIGHT edge
                 room_r, room_l = 1.25, 3.2
+        else:
+            room_l, room_r = 3.6, 2.75
         return room_l, room_r
 
     def _solve_ltv_lateral(self, e_y0, e_psi0, v_seq, k_seq, y_ref_seq=None):
@@ -234,12 +236,19 @@ class MPCTrackDriver(UDPTrackDriver):
         k_max = float(np.max(np.abs(self.kappa[idx_seq])))
         v_drop_ahd = v0 - float(self.v_opt[int(idx_seq[-1])]) / 3.6
         in_heavy_brake = v_drop_ahd > 8.0
-        max_dev = 1.05 if in_heavy_brake else (2.25 if k_max < 0.0022 else 1.85)
+        if in_heavy_brake:
+            max_dev_l, max_dev_r = 1.05, 1.05
+        elif k_max < 0.0018:
+            # Asymmetric straight-line corridor: Mulsanne has wide open asphalt on the LEFT (-3.1m)
+            # while the right guardrail sits closer (+2.05m).
+            max_dev_l, max_dev_r = 3.10, 2.05
+        else:
+            max_dev_l, max_dev_r = 1.85, 1.85
         y_pass_tgt = 0.0
         if chosen_side == -1:
-            y_pass_tgt = float(np.clip(y_obs_rel - w_clear, max(y_min_trk, -max_dev), min(y_max_trk, max_dev)))
+            y_pass_tgt = float(np.clip(y_obs_rel - w_clear, max(y_min_trk, -max_dev_l), min(y_max_trk, max_dev_r)))
         elif chosen_side == +1:
-            y_pass_tgt = float(np.clip(y_obs_rel + w_clear, max(y_min_trk, -max_dev), min(y_max_trk, max_dev)))
+            y_pass_tgt = float(np.clip(y_obs_rel + w_clear, max(y_min_trk, -max_dev_l), min(y_max_trk, max_dev_r)))
 
         # Check if ego can physically clear rival laterally before longitudinal contact
         lat_rate = 1.5 if in_heavy_brake else (3.2 if k_max < 0.0022 else 2.0)
@@ -256,8 +265,8 @@ class MPCTrackDriver(UDPTrackDriver):
 
             # Track + side-blind-spot corridor at step k
             rl_k, rr_k = self.corridor_bounds_at(int(idx_seq[k]))
-            ymin_k = max(-(max(0.4, rl_k - 0.35)), -max_dev)
-            ymax_k = min(+(max(0.4, rr_k - 0.35)), +max_dev)
+            ymin_k = max(-(max(0.4, rl_k - 0.35)), -max_dev_l)
+            ymax_k = min(+(max(0.4, rr_k - 0.35)), +max_dev_r)
             if left_occ and k <= 6:
                 ymin_k = max(ymin_k, y_car_rel - 0.15)
             if right_occ and k <= 6:
