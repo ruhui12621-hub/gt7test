@@ -142,6 +142,18 @@ class UDPTrackDriver:
             max_steer_cmd=self.max_steer_cmd,
         )
         self._apply_speed_caps()
+        # At Le Mans an aggressive learned straight-line grip multiplier can
+        # demand more braking than the R34 delivers before Indianapolis.
+        if 13520 <= self.s[-1] <= 13530 and self.v_top_kph >= 300:
+            decel = 13.0 * min(1.0, self.mu / 0.96) * wet_brk
+            for start, apex, speed in ((5500, 5940, 92), (9100, 9575, 105)):
+                zone = (self.s >= start) & (self.s <= apex)
+                distance = apex - self.s[zone]
+                # Measured deceleration above 240 km/h exceeds 14 m/s².
+                # Keep the conservative last 140 m for turn-in.
+                extra = np.maximum(0, distance - 140) if self.mu >= .94 and apex == 9575 else 0
+                limit = 3.6 * np.sqrt((speed / 3.6)**2 + 2 * decel * distance + 2 * extra)
+                self.v_opt[zone] = np.minimum(self.v_opt[zone], limit)
 
     # Steering-scale table is only measured up to ~265 km/h. Faster cars (330 P4, R34)
     # reset at the 9,050 m fast kink when arriving at 280-296 km/h, so cap those zones.

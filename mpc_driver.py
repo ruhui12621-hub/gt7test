@@ -239,6 +239,9 @@ class MPCTrackDriver(UDPTrackDriver):
         k_max = float(np.max(np.abs(self.kappa[idx_seq])))
         v_drop_ahd = v0 - float(self.v_opt[int(idx_seq[-1])]) / 3.6
         in_heavy_brake = v_drop_ahd > 8.0
+        if active and k_max >= 0.010 and v0 < 25 and ds0 < 6 and abs(dy0) < 1.55:
+            # Follow through a crowded apex, preserving predicted gap braking.
+            chosen_side = 0
         if in_heavy_brake:
             max_dev_l, max_dev_r = 1.05, 1.05
         elif k_max < 0.0018:
@@ -503,6 +506,11 @@ class MPCTrackDriver(UDPTrackDriver):
         # Joint longitudinal command: 3-zone smooth control (Full Gas -> Coast/Lift -> Proportional Trail-Brake)
         # Eliminates mid-corner bang-bang brake stabbing that previously threw away 12-15 s/lap.
         look_brk = int(np.clip(self.latency_s * max(v_kph, 30.0) / 3.6, 3, 16))
+        # At 55 km/h the R34 travels only 1.47 m during input latency.
+        # Avoid looking 3 m ahead while already trail-braking at a dry apex.
+        if (v_kph < 80 and abs(k0) > 0.020 and self.mu >= 0.92 and
+                dist_err < 0.8 and max(abs(front_slip), abs(rear_slip)) < 0.08):
+            look_brk = int(np.clip(round(self.latency_s * v_kph / 3.6), 1, 16))
         win = (i0 + np.arange(0, look_brk + 1)) % self.n
         v_now_opt = float(self.v_opt[i0])
         v_tgt_kph = float(self.v_opt[win].min())
@@ -511,7 +519,13 @@ class MPCTrackDriver(UDPTrackDriver):
         if v_lim_seq[0] < v_ref_seq[0] * 0.99:
             # Never stab brakes mid-apex when already slower than v_opt and cleanly on-line
             if not (v_kph < v_now_opt - 1.5 and v_kph < 115.0 and dist_err < 1.8):
-                v_tgt_kph = min(v_tgt_kph, float(v_lim_seq[0]) * 3.6)
+                trim = float(v_lim_seq[0]) * 3.6
+                # Large lateral corrections at Mulsanne can drive inferred
+                # curvature far above road curvature. Bound that trim only.
+                if (7600 <= self.s[i0] <= 7690 and 1.8 <= dist_err < 5.0
+                        and self.mu >= .70 and abs(yaw_rate) < .8 and v_kph < 85):
+                    trim = max(trim, v_tgt_kph * 0.86)
+                v_tgt_kph = min(v_tgt_kph, trim)
         if v_obs_cap is not None:
             v_obs_near = float(np.min(v_obs_cap[:3]))
             if np.isfinite(v_obs_near):
@@ -550,6 +564,10 @@ class MPCTrackDriver(UDPTrackDriver):
             if front_slip < -0.15 and v_kph > 55.0:
                 brake = int(max(brk_floor, brake * 0.80))
             self._slip_int *= 0.85
+
+        # Do not reapply power between brake pulses on the Indianapolis approach.
+        if 9350 <= self.s[i0] < 9550 and is_braking_zone and v_kph >= v_tgt_kph - 4:
+            gas = 0
 
         # Closed-loop PI rear slip-ratio traction control + full throttle cut during spin catch
         if gas > 0 and v_kph > 35.0:

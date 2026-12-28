@@ -16,7 +16,7 @@ from offline_sim import VehicleParams, simulate_lap
 from tire_plan import wet_mu
 
 
-def build_ref_timetable(track_npz, profile_path, tire="IM", step_m=1000):
+def build_ref_timetable(track_npz, profile_path, tire="IM", step_m=1000, *, verify=False):
     prof = json.loads(Path(profile_path).read_text(encoding="utf-8"))
     params = VehicleParams.from_profile(profile_path)
     drv = MPCTrackDriver.from_npz(
@@ -33,6 +33,10 @@ def build_ref_timetable(track_npz, profile_path, tire="IM", step_m=1000):
         latency_s=float(prof["latency_s"]),
     )
     res = simulate_lap(drv, track_npz, params=params, dt=0.05)
+    if verify and (not res["completed"] or res["off_track_steps"] != 0):
+        raise RuntimeError(
+            f"R34 lap completed={res['completed']}, off_track_steps={res['off_track_steps']}"
+        )
     ss, vs = res["ss"], res["vs"]
     ts = np.arange(len(ss), dtype=np.float64) * 0.05
     n_max = int(ss.max())

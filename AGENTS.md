@@ -2,6 +2,8 @@
 
 Any AI agent opening this repository MUST follow these workflow, verification, and post-lap spot-check rules before modifying code or running PS5 sessions.
 
+Read [HANDOFF.md](HANDOFF.md) first for the paused WTC 700 session and outstanding checks. Never resume a handed-off session just to inspect it.
+
 ## 0. Companion Repositories (Input & Capture Stack)
 When investigating controller latency, Named Pipe `menu.Driver()` IPC, OBS frame capture, or Chiaki UDP feedback transmission, refer directly to these upstream source repositories (no need to ask the user for locations):
 - **ChiakiForge (Windows Bundle, Named Pipe `api/menu.py`, OBS `api/forge-frame.c` / `api/video.py`)**: https://github.com/ruhui12621-hub/ChiakiForge
@@ -32,9 +34,10 @@ Never optimize purely from aggregate lap times or CSV averages. After every comp
      - Traffic evasion misses (e.g., daylight non-braking cars with dim taillights) or wrong camera view.
 4. **Fix root causes in code/parameters first**, then run safe clean Sim-to-Real ILC (`lap_auditor.py`) on traffic-free, dry/light-damp segments only.
 5. **Overtaken Audit Mode (`--stop-on-overtaken`)**:
-   - When diagnosing race-craft or pace drops, run `async_runner.py` with `--stop-on-overtaken`.
+   - For WTC 700 overtaking audits, including every resume after a stop, run `async_runner.py` with `--stop-on-overtaken`.
    - As soon as top-left GT7 rank (`read_race_rank`) drops (`cur_rank > best_rank`) continuously for `>= 1.0 s`, the runner prints `OVERTAKEN_STOP` and automatically pauses GT7 so you can immediately inspect the preceding 5 seconds of 60 Hz telemetry + `v_*.jpg` frames, diagnose the exact root cause, and fix it.
-   - **Auto-Restart Rule**: Once the overtake root cause is fixed, unit-tested, and pushed, **immediately click Retry (`right` -> `cross`) and restart the race with `--stop-on-overtaken`** without waiting to ask the user.
+   - **Restart after severe errors**. For a crash, substantial excursion or comparable loss of control, diagnose and fix the cause, pass the verification gate, then use Retry from the confirmed pause menu and run with `--rolling-start --stop-on-overtaken`. For an ordinary pass, review and optimize, then resume the same race with `--stop-on-overtaken` and without `--rolling-start`. If the user requests a paused handoff, leave the game paused.
+   - Treat `OFF_TRACK_STOP` as a review trigger. Inspect the footage before classifying an incident. Verify the UDP pause flag after any stop.
 6. **Unattended Time-Trial Auto-ILC (`--auto-ilc-loop`)**:
    - To tune `mu_map` and auto-learn 3D track elevation/slope `y(s), slope(s)` with zero human intervention, enter GT7 Time Trial (empty track) and run:
      ```powershell
@@ -59,10 +62,11 @@ Never optimize purely from aggregate lap times or CSV averages. After every comp
   - Never trigger `AUTO_STRATEGY_EMERGENCY_PIT` on the final lap (`cur_lap >= eff_total_laps`). Only fill full tank (`max(4, laps_left)`) on mid-race pits (`<= L3`).
 
 ## 4. Verification Gate Before Every PS5 Run & Commit
-1. Run full unit test suite (must be 100% pass, currently **109/109**):
+1. Run full unit test suite (must be 100% pass, currently **116/116**):
    ```powershell
    $env:PYTHONPATH = 'C:\Users\admin\Desktop\新建文件夹\ChiakiForge-Windows-x64\ChiakiForge;C:\Users\admin\Documents\Codex\2026-12-20\obs-2\work\lib;.'
    python -m unittest discover -s . -p "test_*.py" -q
+   python verify_lemans.py
    ```
 2. Verify offline digital-twin simulation (`offline_sim.py` with `MPCTrackDriver` + `profiles/car_210_r34.json` + `track_udp_r34_ilc.npz`) completes with **`off_track_steps == 0`**.
 

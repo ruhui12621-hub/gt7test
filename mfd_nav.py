@@ -83,6 +83,11 @@ def read_race_rank(im, templates=None, min_score=0.68):
         best = int(np.argmax(scores))
         if scores[best] < min_score:
             return None
+        # A single 8 is wider than the second digit of 18 in the capture feed.
+        if best == 3 and scores[8] >= min_score and scores[3] - scores[8] < 0.10:
+            bg = np.pad((canvas < 0).astype(np.uint8), 1, constant_values=1)
+            if cv2.connectedComponents(bg, connectivity=4)[0] == 4:
+                best = 8
         digits.append(best)
     val = digits[0] if len(digits) == 1 else (digits[0] * 10 + digits[1])
     return val if 1 <= val <= 20 else None

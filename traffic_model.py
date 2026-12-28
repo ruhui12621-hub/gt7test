@@ -446,7 +446,10 @@ class TrafficMPC:
                     # Tight-hairpin yield (Arnage / Mulsanne / Chicane apexes): never dive-bomb full gas into apex rival
                     closing_fast = (self.dw_dt > 20.0) or (self.last_ttc < 0.85)
                     if abs(kappa_cur) >= 0.006 and abs(car.x) < 115:
-                        if car.width >= 185:
+                        # Release the brake floor when a slow apex rival pulls away.
+                        if 185 <= car.width < 245 and v_kph < 90 and self.dw_dt < -25:
+                            gas_cap = min(gas_cap, 125)
+                        elif car.width >= 185:
                             gas_cap = 0
                             brake_min = max(brake_min, 150)
                         elif car.width >= 140:
@@ -468,7 +471,10 @@ class TrafficMPC:
                     if obs_confirmed or prob >= 0.85:
                         brk_w = 155 if high_speed else 205
                         lift_w = 115 if high_speed else 155
-                        if car.width >= brk_w and abs(car.x) < 110 and (v_kph >= 85.0 or self.dw_dt > 15.0 or car.width >= 245):
+                        # A blocked lane need not mean a shrinking gap on exit.
+                        if v_kph < 100 and self.dw_dt < -25 and 155 <= car.width < 235:
+                            gas_cap = 175 if car.width < 200 else 110
+                        elif car.width >= brk_w and abs(car.x) < 110 and (v_kph >= 85.0 or self.dw_dt > 15.0 or car.width >= 245):
                             gas_cap = 0
                             brake_min = 220
                         elif car.width >= lift_w:

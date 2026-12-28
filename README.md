@@ -1,5 +1,7 @@
 # GT7 Le Mans Autonomous Racing Stack (60 Hz UDP + 15 Hz Vision + Auto-ILC)
 
+**[最新实车交接 · 2026-12-28](HANDOFF.md)** — 勒芒 WTC 700，第 1 圈 P6 暂停。接手前请先读交接记录。
+
 End-to-end closed-loop autonomous racing system for **Gran Turismo 7** (PS5 via [ChiakiForge](https://github.com/ruhui12621-hub/ChiakiForge) + [chiaki-ng-controller](https://github.com/ruhui12621-hub/chiaki-ng-controller) + 60 Hz Salsa20 UDP telemetry) targeting **Circuit de la Sarthe WTC 700 (30-min)**.
 
 ## Architecture
@@ -17,7 +19,7 @@ End-to-end closed-loop autonomous racing system for **Gran Turismo 7** (PS5 via 
 
 - **R34 GT-R V·spec II Nür '02 (`car_id=210`, `PP 699.90`, `931–1,001 PS / 1,083 kg`, AWD, IM)**:
   - **59.7 Hz** event-driven control rate (`dt_med = 16.0 ms`), **`96 ms`** end-to-end latency, **`318.2 km/h`** top speed, **`0.311 m`** median lateral error (`p95 = 1.00 m`).
-  - **Unattended Time Trial (dry, 0 resets, 0 crashes, learned 3D elevation/slope)**: **`4'36.749`** official GT7 best lap; **`109/109`** unit tests passing; offline digital twin **`264.8 s`** (`0` off-track).
+  - **Unattended Time Trial (dry, 0 resets, 0 crashes, learned 3D elevation/slope)**: **`4'36.749`** official GT7 best lap; **`116/116`** unit tests passing; offline digital twin **`264.8 s`** (`0` off-track).
 - **Nissan R92CP '92 (`PP 699.96`, `493 PS / 901 kg`, IM)**: **`4'40.631`** FL, P3 podium, 1-stop `pit@L4`.
 
 ## Quick Start (Windows PowerShell 5.1)
@@ -25,8 +27,9 @@ End-to-end closed-loop autonomous racing system for **Gran Turismo 7** (PS5 via 
 ```powershell
 $env:PYTHONPATH = 'C:\Users\admin\Desktop\新建文件夹\ChiakiForge-Windows-x64\ChiakiForge;C:\Users\admin\Documents\Codex\2026-12-20\obs-2\work\lib;.'
 
-# 1. Run full unit test suite (109/109)
+# 1. Run full unit test suite (116/116)
 python -m unittest discover -s . -p "test_*.py" -q
+python verify_lemans.py
 
 # 2. Unattended Time-Trial Auto-ILC (learns 3D slope + hot-reloads mu_map every lap)
 python async_runner.py ..\run_tt_auto_ilc `
@@ -38,7 +41,7 @@ python async_runner.py ..\run_tt_auto_ilc `
 python async_runner.py ..\run_wtc700_stage1 `
   --track-map track_udp_r34_ilc.npz `
   --profile profiles\car_210_r34.json `
-  --seconds 1200 --tire IM --auto-mu --rolling-start --auto-strategy --total-laps 0
+  --seconds 1200 --tire IM --auto-mu --rolling-start --auto-strategy --total-laps 0 --stop-on-overtaken
 
 # 4. Post-Lap Suspicious-Segment Visual + Telemetry Spot-Check (see AGENTS.md for full handoff rules)
 python spot_check.py runs\r2_stage2 --top 1

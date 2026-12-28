@@ -142,6 +142,33 @@ class VisionSnapshot:
     rank: int = 0
 
 
+class RankGuard:
+    """Use only fresh observations. Brief rank-change flashes do not count as passes."""
+    def __init__(self):
+        self.best = self.candidate = self.loss = self.last_valid = self.seq = None
+
+    def update(self, t, seq, rank):
+        if seq == self.seq or not 1 <= rank <= 20:
+            return False
+        self.seq = seq
+        if self.last_valid is None or t - self.last_valid > 0.4:
+            self.candidate = self.loss = None
+        self.last_valid = t
+        if self.best is not None and rank > self.best:
+            self.candidate = None
+            if self.loss is None:
+                self.loss = t
+            return t - self.loss >= 1.0
+        self.loss = None
+        if rank == self.best:
+            self.candidate = None
+        elif self.candidate != rank:
+            self.candidate, self.since = rank, t
+        elif t - self.since >= 0.45:
+            self.best, self.candidate = rank, None
+        return False
+
+
 class _VisionProcessor:
     """Shared stateful 15-20 Hz HUD + TrafficMPC processor (used by both thread and process workers)."""
 
@@ -159,6 +186,7 @@ class _VisionProcessor:
         self._rem_time_s = -1.0
         self._rem_buf = []
         self._rank = 0
+        self._rank_time = -10.0
         self._rank_buf = []
         self._last_save = -1.0
         self._save_idx = 0
@@ -221,7 +249,11 @@ class _VisionProcessor:
                     self._rem_time_s = med
 
         rk = read_race_rank(im)
+        if t - self._rank_time > 0.4:
+            self._rank_buf.clear()
+            self._rank = 0
         if rk is not None:
+            self._rank_time = t
             self._rank_buf.append(int(rk))
             if len(self._rank_buf) > 5:
                 self._rank_buf.pop(0)
@@ -260,7 +292,7 @@ class _VisionProcessor:
             obs_left_occ=bool(obs_st.get("left_occ", False)),
             obs_right_occ=bool(obs_st.get("right_occ", False)),
             obs_pass_side=int(obs_st.get("pass_side", 0)),
-            rank=int(self._rank),
+            rank=int(self._rank) if rk is not None else 0,
         )
 
 
@@ -627,10 +659,21 @@ def run_60hz_session(
     if race_plan is not None:
         print("AUTO_STRATEGY:", race_plan["summary"], flush=True)
 
-    if menu_mod.call("status") != "READY" or menu_mod.press("cross") != "OK":
-        raise RuntimeError("resume failed")
-
     vis_worker.start()
+    try:
+        if use_process_vision and stop_on_overtaken:
+            deadline = time.monotonic() + 12
+            while not vis_worker.snapshot().frame_seq:
+                if time.monotonic() > deadline:
+                    raise RuntimeError("no video before resume")
+                time.sleep(0.03)
+        if menu_mod.call("status") != "READY" or menu_mod.press("cross") != "OK":
+            raise RuntimeError("resume failed")
+    except BaseException:
+        vis_worker.stop()
+        if tel_obj is None:
+            tel.close()
+        raise
     csv_path = root / "udp_60hz.csv"
     pit_handover = False
     auto_pit_active = bool(pit_in)
@@ -663,10 +706,8 @@ def run_60hz_session(
     drive_btn_ok = None
     use_event_driven = hasattr(tel, "wait_fresh")
     last_stop_check_t = -1.0
-    best_rank = None
-    best_cand = None
-    best_cand_since = None
-    overtaken_since = None
+    guard = RankGuard()
+    off_since = None
     overtaken_info = None
     ilc_lap_buf = []
     ilc_cur_lap = None
@@ -690,6 +731,7 @@ def run_60hz_session(
                     "t", "s_m", "x", "z", "vx", "vz", "speed_kph", "yaw_rate",
                     "front_slip", "rear_slip", "steer", "gas", "brake", "lat_err",
                     "mu", "fuel_pct", "tire_wear", "wetness", "mpc_mode", "lap", "car_id", "y",
+                    "rank", "best_rank", "remaining_s", "bumper", "frame", "fm", "obs_ds", "obs_dy", "obs_active", "mfd",
                 ])
                 while True:
                     drive_btn_ok = sender.supports_button
@@ -811,7 +853,20 @@ def run_60hz_session(
                                 g_u = min(g_u, 130)
 
                     cmd = (s_u, g_u, b_u)
+                    if not auto_pit_active and u_info["dist_err"] > 5.0:
+                        # Regain the road without full throttle on the grass.
+                        cap = 0 if pkt["speed_kph"] > 56 else 90
+                        cmd = (s_u, min(g_u, cap), b_u)
                     s_m = u_info["s_m"]
+                    if (stop_on_overtaken and on_track_elapsed > 4 and 300 < s_m < 13100
+                            and u_info["dist_err"] > 7 and not vis.pit_modal):
+                        if off_since is None:
+                            off_since = t
+                        elif t - off_since > 0.55:
+                            print(f"OFF_TRACK_STOP t={t:.2f} s={s_m:.1f} err={u_info['dist_err']:.1f}", flush=True)
+                            break
+                    else:
+                        off_since = None
                     idx = udp_drv.idx or 0
                     # Pit-exit soft merge: when exiting pit lane (s in 350..900m, err > 2.5m),
                     # cap speed at 122..132 km/h for 300m so the car merges smoothly before Dunlop Chicane
@@ -971,47 +1026,12 @@ def run_60hz_session(
                                 pit_handover = True
                                 break
 
-                    # Overtaken audit guard (--stop-on-overtaken): pause immediately for root-cause review
-                    # whenever race position drops continuously for >= 1.0 s (armed past rolling start).
-                    # Require new best_rank to be held >= 0.8s so transient OCR glitches never poison best_rank.
-                    if stop_on_overtaken and not auto_pit_active and on_track_elapsed >= 12.0 and vis.bumper_cam and vis.rank >= 1:
-                        if best_rank is None:
-                            if best_cand != vis.rank:
-                                best_cand = int(vis.rank)
-                                best_cand_since = t
-                            elif (t - best_cand_since) >= 0.6:
-                                best_rank = int(vis.rank)
-                                best_cand = None
-                        elif vis.rank < best_rank:
-                            overtaken_since = None
-                            if (best_rank - vis.rank) <= 4:
-                                if best_cand != vis.rank:
-                                    best_cand = int(vis.rank)
-                                    best_cand_since = t
-                                elif (t - best_cand_since) >= 0.8:
-                                    best_rank = int(vis.rank)
-                                    best_cand = None
-                        elif vis.rank > best_rank:
-                            best_cand = None
-                            if (vis.rank - best_rank) <= 4:
-                                if overtaken_since is None:
-                                    overtaken_since = t
-                                elif (t - overtaken_since) >= 1.2:
-                                    overtaken_info = {
-                                        "best_rank": int(best_rank),
-                                        "cur_rank": int(vis.rank),
-                                        "t": round(float(t), 2),
-                                        "s_m": round(float(s_m), 1),
-                                        "v_kph": round(float(pkt["speed_kph"]), 1),
-                                    }
-                                    print(
-                                        f"OVERTAKEN_STOP P{best_rank}->P{vis.rank} t={t:.2f}s s={s_m:.1f}m v={pkt['speed_kph']:.1f}kph",
-                                        flush=True,
-                                    )
-                                    break
-                        else:
-                            best_cand = None
-                            overtaken_since = None
+                    if stop_on_overtaken and not vis.pit_modal and guard.update(t, vis.frame_seq, vis.rank):
+                        overtaken_info = dict(best_rank=guard.best, cur_rank=vis.rank,
+                                              t=round(t, 2), s_m=round(float(s_m), 1),
+                                              v_kph=round(float(pkt['speed_kph']), 1))
+                        print(f"OVERTAKEN_STOP P{guard.best}->P{vis.rank} t={t:.2f}s s={s_m:.1f}m v={pkt['speed_kph']:.1f}kph", flush=True)
+                        break
 
                     # Unattended Time-Trial Auto-ILC lap-to-lap hot-reload loop + reset self-healing
                     if auto_ilc_loop and not auto_pit_active:
@@ -1152,6 +1172,8 @@ def run_60hz_session(
                         f"{live_mu:.3f}", f"{pkt['fuel_pct']:.2f}", f"{vis.tire_wear:.3f}",
                         f"{vis.wetness:.3f}", vis.mpc_mode, pkt["lap"], pkt["car_id"],
                         f"{pkt.get('y', 0.0):.3f}",
+                        vis.rank, guard.best or 0, vis.rem_time_s, int(vis.bumper_cam), vis.frame_seq,
+                        current_fm, round(vis.obs_ds, 2), round(vis.obs_dy, 2), int(vis.obs_active), vis.mfd_page,
                     ])
                     if ticks % 120 == 0:
                         cf.flush()
@@ -1174,9 +1196,13 @@ def run_60hz_session(
                 _winmm.timeEndPeriod(1)
             except Exception:
                 pass
-        vis_worker.stop()
-        if tel_obj is None:
-            tel.close()
+        try:
+            if ticks > 0 and not pit_handover and not (pkt and pkt.get("paused")):
+                print("Pause request", menu_mod.press("options"), flush=True)
+        finally:
+            vis_worker.stop()
+            if tel_obj is None:
+                tel.close()
         if pit_handover and telemetry_ip:
             # Fill full tank (laps_left >= 4) at mid-race pit stop (lap <= 3) to guarantee a true 1-stop,
             # but on late-race emergency pits only fill the exact remaining laps!
@@ -1191,8 +1217,6 @@ def run_60hz_session(
                 save_dir=root,
                 unpause_first=False,
             )
-        elif ticks > 0:
-            print("Pause request", menu_mod.press("options"), flush=True)
 
     return {
         "ticks": ticks,
