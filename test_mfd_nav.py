@@ -41,20 +41,29 @@ class TestMfdNav(unittest.TestCase):
     def test_detect_tire_wear_fresh_vs_worn(self):
         fresh = _blank()
         # White vertical bars in all 4 boxes
-        fresh[462:486, 192:202] = (230, 230, 230)
-        fresh[462:486, 233:243] = (230, 230, 230)
-        fresh[492:516, 192:202] = (230, 230, 230)
-        fresh[492:516, 233:243] = (230, 230, 230)
+        fresh[480:498, 192:202] = (230, 230, 230)
+        fresh[480:498, 233:243] = (230, 230, 230)
+        fresh[507:525, 192:202] = (230, 230, 230)
+        fresh[507:525, 233:243] = (230, 230, 230)
         w0 = detect_tire_wear(fresh)
         self.assertEqual(w0["max"], 0.0)
 
         worn = fresh.copy()
         # Turn front tires bright red (BGR = 0,0,230)
-        worn[462:486, 192:202] = (0, 0, 230)
-        worn[462:486, 233:243] = (0, 0, 230)
+        worn[480:498, 192:202] = (0, 0, 230)
+        worn[480:498, 233:243] = (0, 0, 230)
         w1 = detect_tire_wear(worn)
         self.assertGreater(w1["front_max"], 0.85)
         self.assertEqual(w1["rear_max"], 0.0)
+
+    def test_wear_fills_down_from_top_in_960x540_feed(self):
+        im = _blank()
+        im[480:489, 192:202] = (0, 0, 185)
+        im[489:498, 192:202] = 255
+        im[507:525, 233:243] = (0, 0, 185)
+        im[493:498, 233:243] = (0, 0, 185)  # isolated lower reflection
+        wear = detect_tire_wear(im)
+        self.assertEqual((wear["fl"], wear["fr"], wear["rr"]), (.5, 0, 1))
 
     def test_green_only_fuel_gauge(self):
         im = _blank()

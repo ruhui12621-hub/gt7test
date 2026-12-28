@@ -724,6 +724,7 @@ def run_60hz_session(
     fm_change_ok = False
     last_page_t = -10.0
     wear_pit_streak = 0
+    final_clock_seen = False
     tot_laps_cand = None
     tot_laps_streak = 0
     stuck_since = None
@@ -809,7 +810,8 @@ def run_60hz_session(
                     # Wait until on_track_elapsed >= 6.0s (rolling) / 2.0s (resume), require 1.5s continuous non-bumper,
                     # and space R1 taps by >= 1.2s so GT7 + 15 Hz VisionWorker settle before re-evaluating.
                     cam_wait_s = 6.0 if rolling_start else 2.0
-                    if vis.frame_seq > 0 and on_track_elapsed >= cam_wait_s and not pit_state.get("udp_pit") and not vis.pit_modal:
+                    if (vis.frame_seq > 0 and on_track_elapsed >= cam_wait_s and t - exit_t >= 5.0
+                            and not pit_state.get("udp_pit") and not vis.pit_modal):
                         if vis.bumper_cam:
                             cam_bad_since = None
                             cam_r1_tries = 0
@@ -867,6 +869,7 @@ def run_60hz_session(
                     }
                     if use_mpc:
                         step_kwargs["obstacles"] = obs_payload
+                        udp_drv.pit_merge = t - exit_t < 20
                     s_u, g_u, b_u, u_info = udp_drv.step(
                         pkt["x"],
                         pkt["z"],
@@ -969,6 +972,12 @@ def run_60hz_session(
                         if auto_total_laps and vis.rem_time_s >= 0.0:
                             avg_lap = 285.0 + 35.0 * min(1.0, vis.wetness / 0.45)
                             new_tot = estimate_total_laps(cur_lap, s_m, vis.rem_time_s, avg_lap_s=avg_lap)
+                            # A damp sector should not repeatedly give back
+                            # the last lap of fuel while the circuit dries.
+                            if (cur_lap >= 4 and new_tot < eff_total_laps
+                                    and vis.rem_time_s > 300 and vis.wetness < .5):
+                                new_tot = max(new_tot, estimate_total_laps(
+                                    cur_lap, s_m, vis.rem_time_s, avg_lap_s=280.0))
                             if new_tot != eff_total_laps:
                                 if new_tot == tot_laps_cand:
                                     tot_laps_streak += 1
@@ -1003,7 +1012,7 @@ def run_60hz_session(
                             wear_pit_streak += 1
                         else:
                             wear_pit_streak = 0
-                        if wear_pit_streak >= 5 and t - exit_t > 50 and not auto_pit_active and cur_lap < eff_total_laps:
+                        if wear_pit_streak >= 5 and not final_clock_seen and t - exit_t > 50 and not auto_pit_active and cur_lap < eff_total_laps:
                             auto_pit_active = True
                             auto_pit_laps_left = max(1, eff_total_laps - cur_lap)
                             print(f"AUTO_STRATEGY_TIRE_PIT lap={cur_lap} front_wear={vis.front_wear:.2f}", flush=True)
@@ -1012,7 +1021,10 @@ def run_60hz_session(
                         # Allow up to FM4 with zero-blackout drive+button to unlock true 1-stop (3L+4L) + lower tire wear
                         tgt_fm = min(int(tgt_fm), 6 if serviced_lap >= 0 or cur_lap >= 4 else 4)
                         # Unlatch pit-in if countdown OCR later confirms this is the final lap (e.g. rem < 180s)
-                        is_final_lap_by_clock = (vis.rem_time_s >= 0.0 and vis.rem_time_s < 180.0)
+                        # A transient unreadable clock must not re-enable a
+                        # late pit once the final three minutes are confirmed.
+                        final_clock_seen |= 0.0 <= vis.rem_time_s < 180.0
+                        is_final_lap_by_clock = final_clock_seen
                         if auto_pit_active and (cur_lap >= eff_total_laps or is_final_lap_by_clock) and not pit_state.get("udp_pit"):
                             auto_pit_active = False
                             print(f"AUTO_STRATEGY_CANCEL_FINAL_LAP_PIT lap={cur_lap} rem={vis.rem_time_s:.0f}s", flush=True)

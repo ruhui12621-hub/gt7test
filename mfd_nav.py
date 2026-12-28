@@ -42,7 +42,9 @@ def _extract_rank_glyphs(im):
     bg = float(np.median(roi[:2, :]))
     hi = float(roi.max())
     # Skip bright white rank-change flash animation frames (prevents 8<->3 misreads)
-    if bg > 115.0 or (hi - bg) < 45.0:
+    # Bright sky through the translucent black panel reaches 128;
+    # an actual white transition flash is much brighter.
+    if bg > 135.0 or (hi - bg) < 45.0:
         return []
     thresh = bg + 0.48 * (hi - bg)
     mask = (roi > thresh).astype(np.uint8)
@@ -140,7 +142,7 @@ def estimate_total_laps(cur_lap, s_m, rem_s, avg_lap_s=288.0, track_len_m=13525.
 def detect_tire_wear(im):
     """Estimate 4-wheel tire wear [0.0=fresh .. 1.0=fully red/worn] from Bumper Cam HUD.
 
-    Measures contiguous red fill height from the BOTTOM of each tire bar's inner core
+    Measures contiguous red fill height from the TOP of each tire bar's inner core
     so outer tire-overheat glow or passing red curbs/braking zones cannot false-trigger.
     """
     if im is None or im.size == 0:
@@ -151,12 +153,12 @@ def detect_tire_wear(im):
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
     red = ((hsv[:, :, 0] < 13) | (hsv[:, :, 0] > 167)) & (hsv[:, :, 1] > 125) & (hsv[:, :, 2] > 80)
 
-    # Inner vertical core of each tire bar (height = 22 px, width = 6 px)
+    # Inner vertical core of each tire bar (height = 18 px, width = 6 px)
     boxes = {
-        "fl": (8, 30, 14, 20),
-        "fr": (8, 30, 55, 61),
-        "rl": (38, 60, 14, 20),
-        "rr": (38, 60, 55, 61),
+        "fl": (25, 43, 14, 20),
+        "fr": (25, 43, 55, 61),
+        "rl": (52, 70, 14, 20),
+        "rr": (52, 70, 55, 61),
     }
     out = {}
     for k, (y0, y1, x0, x1) in boxes.items():
@@ -164,10 +166,10 @@ def detect_tire_wear(im):
         h = patch.shape[0]
         # Row is considered worn-red if >= 50% of inner core width is red
         row_red = patch.mean(axis=1) >= 0.5
-        # Count contiguous red rows from bottom upward (allowing 1-px anti-alias gap)
+        # Count contiguous red rows from top downward (allowing 1-px anti-alias gap)
         filled = 0
         gap = 0
-        for is_r in row_red[::-1]:
+        for is_r in row_red:
             if is_r:
                 filled += 1 + gap
                 gap = 0

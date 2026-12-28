@@ -85,6 +85,15 @@ class TestMultiScenarioRegression(unittest.TestCase):
         self.assertEqual(res["off_track_steps"], 0)
         self.assertLessEqual(res["tank_slapper_flips"], 1)  # 1 legitimate R->L flip inside Chicane 2
 
+    def test_wet_rolling_pit_exit_full_lane_offset(self):
+        drv, params = _make_r34_driver(mu=0.80)
+        drv.pit_merge = True
+        res = simulate_lap(drv, TRACK_NPZ, params=params, dt=0.05,
+                           start_idx=306, start_v_kph=100, start_lat_offset_m=15,
+                           s_target_m=340)
+        self.assertTrue(res["completed"])
+        self.assertLess(res["errs_ref"][res["ss"] >= 500].max(), 1.3)
+
     def test_5_pit_exit_large_offset_merge_before_dunlop(self):
         drv, params = _make_r34_driver(mu=0.96)
         # Start 4.0m right of racing line at pit exit (s=520m, 80 kph) and merge cleanly through Dunlop

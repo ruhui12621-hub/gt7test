@@ -43,6 +43,8 @@ class MPCTrackDriver(UDPTrackDriver):
         self.r_delta = float(r_delta)
         self.acc_v_knots = None if acc_v_knots is None else np.asarray(acc_v_knots, dtype=np.float64)
         self.acc_a_knots = None if acc_a_knots is None else np.asarray(acc_a_knots, dtype=np.float64)
+        self.pit_merge = False
+        self._last_position = None
         self._prev_delta = 0.0
         self._prev_steer = 0.0
         self._grip_hat = 1.0  # Real-time online grip estimator from yaw_rate vs commanded delta
@@ -64,7 +66,8 @@ class MPCTrackDriver(UDPTrackDriver):
             # On Dunlop approach, remove the isolated 423 m curvature peak
             # but retain the real braking point for the tightening right.
             for center, radius, taper, width in (
-                (423, 65, 24, 23), (6060, 95, 24, 15), (11420, 47, 20, 21),
+                (423, 65, 24, 23), (1110, 190, 36, 21),
+                (6060, 95, 24, 15), (11420, 47, 20, 21),
                 (12115, 140, 33, 23), (13407, 34, 14, 27)
             ):
                 blend = np.clip((radius - np.abs(s - center)) / taper, 0, 1)
@@ -359,8 +362,25 @@ class MPCTrackDriver(UDPTrackDriver):
             self._grip_hat = min(1.0, self._grip_hat + 0.002)
 
         if mu is not None:
-            wear_factor = 1.0 - 0.34 * max(0.0, float(tire_wear) - 0.50) / 0.50
-            self.set_mu(float(mu) * wear_factor * self._grip_hat)
+            # The red HUD fraction is not an equal loss of friction.
+            # Avoid compounding it with the wet-road derate on dry tarmac.
+            loss = .08 if mu >= .90 else .12
+            wear_factor = 1.0 - loss * max(0.0, float(tire_wear) - 0.50) / 0.50
+            grip = self._grip_hat
+            # During the dry Dunlop S-turns the wheel command can reverse
+            # before yaw does. Don't interpret that delay as standing water.
+            if (self.idx is not None and 940 < self.s[self.idx] < 1240
+                    and mu >= .93 and tire_wear < .55 and abs(yaw_rate) < .70
+                    and max(abs(front_slip), abs(rear_slip)) < .15):
+                grip = max(grip, .92)
+            self.set_mu(float(mu) * wear_factor * grip)
+        # After an automatic return from gravel the car is teleported,
+        # often with full lock still stored from the recovery manoeuvre.
+        if self._last_position is not None and np.hypot(
+                x - self._last_position[0], z - self._last_position[1]) > 30:
+            self.idx = None
+            self._prev_delta = self._prev_steer = self._slip_int = 0.0
+        self._last_position = (x, z)
         i0, dist_err = self._locate(x, z)
 
         spd = float(np.hypot(vx, vz))
@@ -402,6 +422,11 @@ class MPCTrackDriver(UDPTrackDriver):
             )
         )
         e_y = e_y_trk if use_st_obs else (e_y_trk + bounded_bias)
+        # The pit lane begins ~15 m right of the racing line. A full
+        # lateral step saturates steering until the car is crossing the
+        # line sideways. Feed a moving, reachable intercept to the MPC.
+        if self.pit_merge and 0 <= self.s[i0] < 650:
+            e_y = float(np.clip(e_y, -1.65, 1.65))
         h_dot = fx * tfx + fz * tfz
         h_cross = tfx * (-fz) + tfz * fx
         e_psi = float(np.arctan2(h_cross, h_dot))
@@ -555,6 +580,9 @@ class MPCTrackDriver(UDPTrackDriver):
                 if (11415 <= self.s[i0] < 11485 and 1.8 <= dist_err < 4.5
                         and self.mu >= .70 and abs(yaw_rate) < .8 and v_kph < 110):
                     trim = max(trim, v_tgt_kph * .90)
+                if (990 < self.s[i0] < 1240 and self.mu >= .86 and dist_err < 1.5
+                        and abs(yaw_rate) < .55 and abs(front_slip) < .12):
+                    trim = max(trim, min(130, v_tgt_kph * .88))
                 v_tgt_kph = min(v_tgt_kph, trim)
         if v_obs_cap is not None:
             v_obs_near = float(np.min(v_obs_cap[:3]))
@@ -593,6 +621,10 @@ class MPCTrackDriver(UDPTrackDriver):
                 brake = int(max(brk_floor, brake * float(np.sqrt(max(0.25, 1.0 - 0.65 * lat_frac * lat_frac)))))
             if front_slip < -0.15 and v_kph > 55.0:
                 brake = int(max(brk_floor, brake * 0.80))
+                if ((7570 <= self.s[i0] <= 7710 or 9540 <= self.s[i0] <= 9710)
+                        and dist_err > 4 and front_slip < -.20):
+                    # Release locked fronts briefly to regain steering.
+                    brake = min(brake, 148)
             self._slip_int *= 0.85
 
         # Do not reapply power between brake pulses on the Indianapolis approach.

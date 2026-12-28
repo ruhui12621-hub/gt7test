@@ -15,6 +15,12 @@ When investigating controller latency, Named Pipe `menu.Driver()` IPC, OBS frame
 - If a previous runner already paused for a pit-related loss, verify the pause menu and resume directly with `--pit-exit-grace`. Do not retry or wait for a review. Keep ordinary overtaken and incident checks elsewhere, including earlier on the pit lap.
 - Audit the lap and service from recorded data while driving or at the next ordinary stop. Keep the verification gate before every run and sync. No mandatory pit-exit pause.
 
+### 换胎失败教训（2026-12-28 勒芒 WTC 700）
+- 第 3 圈进站，光标尚未落稳就按了上，确认时仍在“不更换”。只完成了加油。旧版日志把确认键发出误记为换胎成功。进出站四轮读数均约 78%、67%、67%、56%，第 6 圈三条胎已全红。
+- 永远先核对实际高亮轮胎，排除“不更换”，再确认。重试仍无法核实就记录失败，不能盲按。进站掉位静默规则不能掩盖选胎失败或车辆故障。
+- 960×540 车头视角的胎条从上向下变红，前轮 y=480..497，后轮 y=507..524。出站需用连续有效画面复核四轮白条恢复、磨损较进站前下降。不得把 HUD 消失、平滑数值重置、按键回执、加满油或切换到加油界面当成已换胎。
+- 保留入站、选胎、出站证据在本地。向用户分别说明换胎与加油结果。未核实须明确标记，不得报告成功。
+
 ## 2. Mandatory Post-Lap Timeout Audit & Visual Spot-Check Mechanism
 Never optimize purely from aggregate lap times or CSV averages. After every completed stint or lap:
 1. **Run `spot_check.py`** on the session directory:

@@ -24,9 +24,24 @@ class TestPitService(unittest.TestCase):
         self.assertEqual(plan["target_fuel_pct"], 0.0)
 
 
+    def test_do_not_confirm_unchanged_tires(self):
+        import numpy as np
+        from pit_service import im_selected, verify_tire_change
+        im = np.zeros((540, 960, 3), dtype=np.uint8)
+        im[485:522, 410:550] = 220
+        self.assertFalse(im_selected(im))
+        im[485:522, 410:550] = 0
+        im[390:465, 530:630] = 205
+        self.assertTrue(im_selected(im))
+        worn = [[.778, .667, .667, .556]] * 3
+        self.assertFalse(verify_tire_change(worn, worn))
+        self.assertFalse(verify_tire_change(worn, []))
+        self.assertTrue(verify_tire_change(worn, [[0, 0, 0, 0]] * 3))
+
     def test_rolling_exit_keeps_driver_session(self):
         from unittest.mock import Mock, patch, call
         import sys
+        import async_runner  # Load torch outside the temporary module registry.
         from pit_service import execute_pit_stop
         tel, menu = Mock(), Mock()
         entry = dict(fuel_pct=8, speed_kph=70, on_track=True)
@@ -35,6 +50,7 @@ class TestPitService(unittest.TestCase):
         tel.wait_fresh.side_effect = [(p, True) for p in packets]
         with patch.dict(sys.modules, {"menu": menu, "video": Mock()}), \
              patch("async_runner.capture_obs_frame", return_value=(1, None)), \
+             patch("pit_service.im_selected", return_value=True), \
              patch("pit_service.pit_autodrive_active", return_value=True), \
              patch("pit_service.time.sleep"):
             result = execute_pit_stop("mock", 4, fuel_per_lap=33, telemetry=tel,

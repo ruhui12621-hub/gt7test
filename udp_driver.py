@@ -146,7 +146,14 @@ class UDPTrackDriver:
         # demand more braking than the R34 delivers before Indianapolis.
         if 13520 <= self.s[-1] <= 13530 and self.v_top_kph >= 300:
             decel = 13.0 * min(1.0, self.mu / 0.96) * wet_brk
-            for start, apex, speed in ((245, 425, 213), (400, 528, 156), (3500, 3965, 86), (5500, 5940, 92), (9100, 9575, 105)):
+            # Leave room for lateral grip before the tightening Mulsanne
+            # right. The uncapped profile still carried 199 km/h at 7548 m.
+            for start, apex, speed in (
+                (245, 425, 213), (400, 528, 156), (510, 766, 84), (865, 1028, 156), (1000, 1148, 136), (1190, 1362, 86),
+                (1580, 1814, 108), (3500, 3965, 86),
+                (5500, 5940, 92), (7100, 7545, 152), (7460, 7640, 78),
+                (9100, 9575, 97),
+            ):
                 zone = (self.s >= start) & (self.s <= apex)
                 distance = apex - self.s[zone]
                 # Measured deceleration above 240 km/h exceeds 14 m/s².

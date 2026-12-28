@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 from pit_control import compute_refuel_pct, pit_autodrive_active
 
@@ -36,6 +37,61 @@ def plan_pit_service(fuel_pct, laps_left, fuel_per_lap=18.5, reserve_pct=8.0, ch
         "target_fuel_pct": float(target_fuel),
         "skip_refuel": target_fuel <= 0.0,
     }
+
+
+def im_selected(im):
+    """WTC 700: only confirm the highlighted IM tile, never the lower pill."""
+    if im is None or im.shape != (540, 960, 3):
+        return False
+    gray = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)
+    if np.median(gray[488:516, 420:540]) > 150:
+        return False
+    tiles = [np.median(gray[395:461, x-43:x+43]) for x in (280, 380, 480, 580, 680)]
+    return tiles[3] > 155 and max(tiles[:3] + tiles[4:]) < 130
+
+
+def verify_tire_change(before, after):
+    """Only three consecutive valid frames showing four fresh bars count."""
+    if len(before) < 3 or len(after) < 3:
+        return False
+    old = np.median(before[-3:], axis=0)
+    new = np.max(after[-3:], axis=0)
+    return bool(new.max() <= .15 and old.max() - new.max() >= .15)
+
+
+def observe_tires(folder, exit_wall_time):
+    """Audit 1 Hz race recordings outside the control loop while driving."""
+    from camera_view import is_bumper_cam
+    from mfd_nav import detect_tire_wear
+    before, after = [], []
+    deadline = time.monotonic() + 22
+    seen = set()
+    while time.monotonic() < deadline:
+        for f in sorted(folder.glob("v_*.jpg"))[-120:]:
+            if f in seen:
+                continue
+            ts = f.stat().st_mtime
+            if time.time() - ts < .25:
+                continue
+            seen.add(f)
+            im = cv2.imread(str(f))
+            if im is None or not is_bumper_cam(im):
+                continue
+            # Reject missing HUD bars. Worn or new, the red channel stays bright.
+            if min(np.mean(im[y:y+18, x:x+5, 2] > 110)
+                   for x in (194, 235) for y in (480, 507)) < .8:
+                continue
+            w = detect_tire_wear(im)
+            values = [w[k] for k in ("fl", "fr", "rl", "rr")]
+            if ts < exit_wall_time - 10:
+                before.append(values)
+            elif ts > exit_wall_time + 2:
+                after.append(values)
+            if verify_tire_change(before, after):
+                print("PIT_TIRE_CONFIRMED", before[-1], after[-1], flush=True)
+                return
+        time.sleep(1)
+    print("PIT_TIRE_UNVERIFIED", before[-1:], after[-1:], flush=True)
 
 
 def execute_pit_stop(
@@ -89,16 +145,26 @@ def execute_pit_stop(
         if modal_seen:
             print("PIT_MODAL_SEEN", flush=True)
             if change_tires:
-                menu.press("up")
-                time.sleep(0.25)
-                for _ in range(max(0, int(tire_right_taps) - 1)):
-                    menu.press("right")
-                    time.sleep(0.20)
-                if save_path:
-                    _, im = capture(video)
-                    cv2.imwrite(str(save_path / "pit_modal_selected.jpg"), im)
+                time.sleep(0.75)
+                for attempt in range(3):
+                    menu.press("up")
+                    time.sleep(0.45)
+                    for _ in range(max(0, int(tire_right_taps) - 1)):
+                        menu.press("right")
+                        time.sleep(0.25)
+                    _, selected = capture(video)
+                    if save_path and selected is not None:
+                        cv2.imwrite(str(save_path / f"pit_selection_{attempt}.jpg"), selected)
+                    if im_selected(selected):
+                        time.sleep(.12)
+                        _, check = capture(video)
+                        if im_selected(check):
+                            break
+                else:
+                    print("PIT_TIRE_SELECTION_UNVERIFIED", flush=True)
+                    return {"rolling_exit": False, "change_tires": False}
             menu.press("cross")
-            print("PIT_TIRE_CONFIRMED", flush=True)
+            print("PIT_TIRE_REQUESTED" if change_tires else "PIT_TIRE_SKIPPED", flush=True)
             time.sleep(1.0)
 
         # 3. Monitor real-time UDP fuel_pct (draining 60Hz queue every tick!)
@@ -141,6 +207,9 @@ def execute_pit_stop(
                     and pkt["speed_kph"] >= 40.0
                 ):
                     if not pause_on_exit:
+                        if change_tires and modal_seen and save_path:
+                            from threading import Thread
+                            Thread(target=observe_tires, args=(save_path, time.time()), daemon=True).start()
                         plan["rolling_exit"] = True
                         print("PIT_EXIT_ROLLING", flush=True)
                         return plan
