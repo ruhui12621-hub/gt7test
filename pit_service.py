@@ -14,6 +14,11 @@ from pit_control import compute_refuel_pct, pit_autodrive_active
 
 def drain_latest_packet(tel, max_reads=200):
     """Drain queued 60 Hz UDP packets and return only the freshest packet (0ms backlog)."""
+    # GT7Telemetry.poll() already drains the socket and caches the last
+    # packet, so it never returns None after the first valid packet.
+    if hasattr(tel, "wait_fresh"):
+        pkt, fresh = tel.wait_fresh(timeout=0.04)
+        return pkt if fresh else None
     latest = None
     for _ in range(max_reads):
         pkt = tel.poll()
@@ -42,13 +47,15 @@ def execute_pit_stop(
     reserve_pct=8.0,
     save_dir=None,
     unpause_first=True,
+    telemetry=None,
+    pause_on_exit=True,
 ):
     """Execute a complete GT7 pit stop on PS5 using HUD + 60 Hz UDP telemetry.
 
     1. Unpauses if needed and waits for the tire-selection modal (never blind-presses).
     2. Navigates off 'Don't Change' onto the target tire slot (tire_right_taps) and confirms.
     3. Monitors live UDP fuel_pct and presses Cross ('Stop Refueling') at exact target_fuel_pct.
-    4. Waits until pit exit hands control back (on_track & speed >= 45 kph) and pauses immediately.
+    4. Waits until pit exit hands control back (on_track & speed >= 45 kph) and optionally pauses.
     """
     import menu
     import video
@@ -59,7 +66,7 @@ def execute_pit_stop(
     if save_path:
         save_path.mkdir(parents=True, exist_ok=True)
 
-    tel = GT7Telemetry(tel_ip, timeout=0.005)
+    tel = telemetry if telemetry is not None else GT7Telemetry(tel_ip, timeout=0.005)
     try:
         if unpause_first:
             menu.press("cross")
@@ -120,7 +127,7 @@ def execute_pit_stop(
                     seen_box_stop
                     and not fuel_done
                     and not plan["skip_refuel"]
-                    and pkt["fuel_pct"] >= max(0.0, plan["target_fuel_pct"] - 6.0)
+                    and plan["target_fuel_pct"] < 100 and pkt["fuel_pct"] >= max(0.0, plan["target_fuel_pct"] - 6.0)
                 ):
                     menu.press("cross")
                     fuel_done = True
@@ -133,6 +140,10 @@ def execute_pit_stop(
                     and pkt["on_track"]
                     and pkt["speed_kph"] >= 40.0
                 ):
+                    if not pause_on_exit:
+                        plan["rolling_exit"] = True
+                        print("PIT_EXIT_ROLLING", flush=True)
+                        return plan
                     for _ in range(5):
                         menu.press("options")
                         time.sleep(0.35)
@@ -152,4 +163,5 @@ def execute_pit_stop(
             time.sleep(0.08)
         return plan
     finally:
-        tel.close()
+        if telemetry is None:
+            tel.close()

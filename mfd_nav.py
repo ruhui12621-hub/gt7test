@@ -104,21 +104,23 @@ def read_remaining_time_s(im, templates=None, min_score=0.58):
         im = cv2.resize(im, (960, 540), interpolation=cv2.INTER_AREA)
     gray = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY).astype(np.float32)
     digits = []
-    for x0, x1 in _CLOCK_SLOTS:
+    for slot, (x0, x1) in enumerate(_CLOCK_SLOTS):
         patch = gray[93:102, x0:x1].copy()
         patch -= patch.mean()
         n = float(np.linalg.norm(patch))
         if n < 15.0:
             return None
         patch /= n
-        scores = [float((patch * tpl[d]).sum()) for d in range(10)]
+        # Each column has a different subpixel alignment at 960x540.
+        bank = tpl[slot] if np.ndim(tpl) == 4 else tpl
+        scores = np.sum(bank * patch, axis=(1, 2))
         best = int(np.argmax(scores))
         if scores[best] < min_score:
             return None
         digits.append(best)
     mins = digits[0] * 10 + digits[1]
     secs = digits[2] * 10 + digits[3]
-    if mins > 30 or secs >= 60:
+    if mins * 60 + secs > 1800 or secs >= 60:
         return None
     return float(mins * 60 + secs)
 
@@ -202,12 +204,22 @@ def detect_mfd_page(im):
     green = int(green_m.sum())
     blue = int(blue_m.sum())
 
+    # R34 has a green-only arc above the POWER / LEAN labels. Validate
+    # both shoulders and centre relative to the up/down arrows, even
+    # when brake assist colours bleed through the transparent background.
+    arc = green_m[15:46, 18:112]
+    if (arc.sum() >= 100 and arc[:, :22].sum() >= 18 and arc[:, -22:].sum() >= 18
+            and arc[:13, 30:64].sum() >= 18 and abs(np.where(arc)[1].mean() - 47) <= 12):
+        light = (hsv[:, :, 1] < 65) & (hsv[:, :, 2] > 155)
+        if light[54:65, :35].sum() >= 15 and light[54:65, 94:123].sum() >= 12:
+            return "fuel_map"
+
     # Lap Times / Session Best page has green Best-Lap label on the LEFT and red +delta on the RIGHT
     # (horizontal separation > 45 px); Fuel Map has green+red/yellow vertically aligned in ONE column (<= 28 px).
     if green >= 35 and (red >= 20 or yellow >= 20) and blue < 15:
         gx = float(np.where(green_m)[1].mean())
         ry_x = float(np.where(red_m | yellow_m)[1].mean())
-        if abs(gx - ry_x) <= 28.0:
+        if abs(gx - ry_x) <= 28.0 and abs(gx - 65) <= 25 and green_m[:45].sum() >= 30:
             return "fuel_map"
     # Torque Distribution has a prominent yellow semicircular arc and no green
     if yellow >= 120 and green < 25:

@@ -9,12 +9,11 @@ When investigating controller latency, Named Pipe `menu.Driver()` IPC, OBS frame
 - **ChiakiForge (Windows Bundle, Named Pipe `api/menu.py`, OBS `api/forge-frame.c` / `api/video.py`)**: https://github.com/ruhui12621-hub/ChiakiForge
 - **Chiaki Controller Core (`gui/include/menuapi.h`, `lib/src/feedbacksender.c`, C/Qt controller sender)**: https://github.com/ruhui12621-hub/chiaki-ng-controller
 
-## 1. Two-Stage Pit-Exit Race Workflow
-- Always run Le Mans WTC 700 (30-min) in **two stages split at Pit Exit (`PIT_EXIT_PAUSED`)**:
-  1. **Stage 1**: Rolling start (`--rolling-start --auto-strategy --total-laps 0 --seconds 1200`) -> Laps 1–3 -> Pit stop (fresh IM tires + full tank) -> automatic `PIT_EXIT_PAUSED`.
-  2. **Post-Stage-1 Review & Optimization**: Pause driving, audit every 1 km segment's timeout (`diff_s`), run the **Visual Spot-Check** below, apply targeted algorithm/ILC improvements, and verify unit tests + offline sim.
-  3. **Stage 2**: Resume from `PIT_EXIT_PAUSED` (`--auto-strategy --total-laps 0 --seconds 1250`, no `--rolling-start`) -> Checkered Flag (P1).
-  4. **Post-Stage-2 Review**: Repeat timeout audit + Visual Spot-Check, update `track_udp_r34_ilc.npz` via clean ILC, verify tests, and commit/sync.
+## 1. Continuous WTC 700 race and pit exception
+- Run with `--auto-strategy --total-laps 0 --stop-on-overtaken --seconds 2300`. Add `--rolling-start` only from the grid. When resuming use the actual `--initial-fm`.
+- **进站前后被超车直接继续，不报告、不暂停。** Only on the planned pit lap, silence position losses from 12,500 m through pit service. Reconnect the driver automatically on rolling exit. Ignore losses for the next 30 seconds, then establish a fresh stable rank. Never replay suppressed passes or compare with the pre-pit best.
+- If a previous runner already paused for a pit-related loss, verify the pause menu and resume directly with `--pit-exit-grace`. Do not retry or wait for a review. Keep ordinary overtaken and incident checks elsewhere, including earlier on the pit lap.
+- Audit the lap and service from recorded data while driving or at the next ordinary stop. Keep the verification gate before every run and sync. No mandatory pit-exit pause.
 
 ## 2. Mandatory Post-Lap Timeout Audit & Visual Spot-Check Mechanism
 Never optimize purely from aggregate lap times or CSV averages. After every completed stint or lap:
@@ -35,7 +34,7 @@ Never optimize purely from aggregate lap times or CSV averages. After every comp
 4. **Fix root causes in code/parameters first**, then run safe clean Sim-to-Real ILC (`lap_auditor.py`) on traffic-free, dry/light-damp segments only.
 5. **Overtaken Audit Mode (`--stop-on-overtaken`)**:
    - For WTC 700 overtaking audits, including every resume after a stop, run `async_runner.py` with `--stop-on-overtaken`.
-   - As soon as top-left GT7 rank (`read_race_rank`) drops (`cur_rank > best_rank`) continuously for `>= 1.0 s`, the runner prints `OVERTAKEN_STOP` and automatically pauses GT7 so you can immediately inspect the preceding 5 seconds of 60 Hz telemetry + `v_*.jpg` frames, diagnose the exact root cause, and fix it.
+   - Outside the pit exception above, as soon as top-left GT7 rank (`read_race_rank`) drops (`cur_rank > best_rank`) continuously for `>= 1.0 s`, the runner prints `OVERTAKEN_STOP` and automatically pauses GT7 so you can immediately inspect the preceding 5 seconds of 60 Hz telemetry + `v_*.jpg` frames, diagnose the exact root cause, and fix it.
    - **Restart after severe errors**. For a crash, substantial excursion or comparable loss of control, diagnose and fix the cause, pass the verification gate, then use Retry from the confirmed pause menu and run with `--rolling-start --stop-on-overtaken`. For an ordinary pass, review and optimize, then resume the same race with `--stop-on-overtaken` and without `--rolling-start`. If the user requests a paused handoff, leave the game paused.
    - Treat `OFF_TRACK_STOP` as a review trigger. Inspect the footage before classifying an incident. Verify the UDP pause flag after any stop.
 6. **Unattended Time-Trial Auto-ILC (`--auto-ilc-loop`)**:

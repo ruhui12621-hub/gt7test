@@ -1,6 +1,6 @@
 # GT7 Le Mans Autonomous Racing Stack (60 Hz UDP + 15 Hz Vision + Auto-ILC)
 
-**[最新实车交接 · 2026-12-28](HANDOFF.md)** — 勒芒 WTC 700，第 1 圈 P6 暂停。接手前请先读交接记录。
+**[最新实车交接 · 2026-12-28](HANDOFF.md)** — 勒芒 WTC 700，进站前后掉位直接继续，不报告、不暂停。出站后 30 秒重新建立名次基准。详见 [AGENTS.md](AGENTS.md)。
 
 End-to-end closed-loop autonomous racing system for **Gran Turismo 7** (PS5 via [ChiakiForge](https://github.com/ruhui12621-hub/ChiakiForge) + [chiaki-ng-controller](https://github.com/ruhui12621-hub/chiaki-ng-controller) + 60 Hz Salsa20 UDP telemetry) targeting **Circuit de la Sarthe WTC 700 (30-min)**.
 
@@ -37,11 +37,11 @@ python async_runner.py ..\run_tt_auto_ilc `
   --profile profiles\car_210_r34.json `
   --tire IM --auto-mu --auto-ilc-loop --max-ilc-laps 6 --seconds 2400
 
-# 3. Run 60 Hz WTC 700 30-min Stage 1 (P20 rolling start -> auto pit@L3)
-python async_runner.py ..\run_wtc700_stage1 `
+# 3. Run 60 Hz WTC 700 30-min race (P20 rolling start -> auto pit@L3)
+python async_runner.py ..\run_wtc700 `
   --track-map track_udp_r34_ilc.npz `
   --profile profiles\car_210_r34.json `
-  --seconds 1200 --tire IM --auto-mu --rolling-start --auto-strategy --total-laps 0 --stop-on-overtaken
+  --seconds 2300 --tire IM --auto-mu --rolling-start --auto-strategy --total-laps 0 --stop-on-overtaken
 
 # 4. Post-Lap Suspicious-Segment Visual + Telemetry Spot-Check (see AGENTS.md for full handoff rules)
 python spot_check.py runs\r2_stage2 --top 1

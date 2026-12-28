@@ -15,6 +15,29 @@ def _blank():
 
 
 class TestMfdNav(unittest.TestCase):
+    def test_clock_recovers_after_stale_read(self):
+        from async_runner import _VisionProcessor
+        proc = _VisionProcessor()
+        for t in (0, .1, .2):
+            proc._update_clock(t, 1620)
+        proc._update_clock(.3, 1259)
+        self.assertEqual(proc._rem_time_s, 1620)
+        proc._update_clock(5, None)
+        self.assertEqual(proc._rem_time_s, -1)
+        for t in (6, 6.1, 6.2):
+            proc._update_clock(t, 1480)
+        self.assertEqual(proc._rem_time_s, 1480)
+
+    def test_clock_slots(self):
+        from mfd_nav import _CLOCK_SLOTS, _load_clock_templates
+        bank = _load_clock_templates()
+        for value in range(0, 1801, 13):
+            im = _blank()
+            for slot, (x, y) in enumerate(_CLOCK_SLOTS):
+                digit = int(f"{value//60:02d}{value%60:02d}"[slot])
+                im[93:102, x:y] = (128 + 300 * bank[slot, digit, :, :, None]).clip(0, 255)
+            self.assertEqual(read_remaining_time_s(im), value)
+
     def test_detect_tire_wear_fresh_vs_worn(self):
         fresh = _blank()
         # White vertical bars in all 4 boxes
@@ -32,6 +55,16 @@ class TestMfdNav(unittest.TestCase):
         w1 = detect_tire_wear(worn)
         self.assertGreater(w1["front_max"], 0.85)
         self.assertEqual(w1["rear_max"], 0.0)
+
+    def test_green_only_fuel_gauge(self):
+        im = _blank()
+        im[434:438, 452:507] = (45, 200, 45)
+        im[446:450, 439:450] = (45, 200, 45)
+        im[446:450, 510:521] = (45, 200, 45)
+        self.assertNotEqual(detect_mfd_page(im), "fuel_map")
+        im[471:474, 421:446] = 235
+        im[471:474, 512:531] = 235
+        self.assertEqual(detect_mfd_page(im), "fuel_map")
 
     def test_detect_mfd_pages(self):
         fm = _blank()

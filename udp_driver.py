@@ -146,12 +146,12 @@ class UDPTrackDriver:
         # demand more braking than the R34 delivers before Indianapolis.
         if 13520 <= self.s[-1] <= 13530 and self.v_top_kph >= 300:
             decel = 13.0 * min(1.0, self.mu / 0.96) * wet_brk
-            for start, apex, speed in ((5500, 5940, 92), (9100, 9575, 105)):
+            for start, apex, speed in ((245, 425, 213), (400, 528, 156), (3500, 3965, 86), (5500, 5940, 92), (9100, 9575, 105)):
                 zone = (self.s >= start) & (self.s <= apex)
                 distance = apex - self.s[zone]
                 # Measured deceleration above 240 km/h exceeds 14 m/s².
                 # Keep the conservative last 140 m for turn-in.
-                extra = np.maximum(0, distance - 140) if self.mu >= .94 and apex == 9575 else 0
+                extra = np.maximum(0, distance - 140) if self.mu >= .94 and apex in (3965, 9575) else 0
                 limit = 3.6 * np.sqrt((speed / 3.6)**2 + 2 * decel * distance + 2 * extra)
                 self.v_opt[zone] = np.minimum(self.v_opt[zone], limit)
 

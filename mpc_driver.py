@@ -55,6 +55,22 @@ class MPCTrackDriver(UDPTrackDriver):
             mu_map = d["mu_map"].copy() if "mu_map" in d.files else None
             y = d["y"].copy() if "y" in d.files else None
             slope = d["slope"].copy() if "slope" in d.files else None
+        # A 1 m resampling kink near the Porsche entry produces a false
+        # 54 m radius for just a few metres. Blend the local path and its
+        # curvature over one steering horizon, retaining the measured mu.
+        if 13520 <= s[-1] <= 13530 and len(s) > 13460:
+            # Also smooth the short alternating bends AFTER the Ford island.
+            # Leave the island itself and all speed/grip caps unchanged.
+            # On Dunlop approach, remove the isolated 423 m curvature peak
+            # but retain the real braking point for the tightening right.
+            for center, radius, taper, width in (
+                (423, 65, 24, 23), (6060, 95, 24, 15), (11420, 47, 20, 21),
+                (12115, 140, 33, 23), (13407, 34, 14, 27)
+            ):
+                blend = np.clip((radius - np.abs(s - center)) / taper, 0, 1)
+                kernel = np.ones(width) / width
+                for values in (x, z, kappa):
+                    values += blend * (np.convolve(values, kernel, "same") - values)
         return cls(s, x, z, kappa, mu_map=mu_map, y=y, slope=slope, **kwargs)
 
     def _accel_max_at(self, v_kph):
@@ -367,6 +383,15 @@ class MPCTrackDriver(UDPTrackDriver):
         # Signed Frenet errors: e_y_trk > 0 means car is LEFT of track; y_car_rel > 0 means car is RIGHT
         rel_x, rel_z = self.x[i0] - x, self.z[i0] - z
         e_y_trk = rel_x * trx + rel_z * trz
+        # The measured Le Mans map ends 46 m before its first sample.
+        # Distance to the nearest endpoint includes longitudinal travel there.
+        if i0 in (0, self.n - 1) and 13520 <= self.s[-1] <= 13530:
+            dx, dz = self.x[0] - self.x[-1], self.z[0] - self.z[-1]
+            gap_sq = dx * dx + dz * dz
+            if 40**2 < gap_sq < 52**2:
+                u = ((x - self.x[-1]) * dx + (z - self.z[-1]) * dz) / gap_sq
+                if 0 <= u <= 1:
+                    dist_err = float(np.hypot(x - self.x[-1] - u * dx, z - self.z[-1] - u * dz))
         y_car_rel = -e_y_trk
         use_st_obs = bool(
             obstacles
@@ -525,6 +550,11 @@ class MPCTrackDriver(UDPTrackDriver):
                 if (7600 <= self.s[i0] <= 7690 and 1.8 <= dist_err < 5.0
                         and self.mu >= .70 and abs(yaw_rate) < .8 and v_kph < 85):
                     trim = max(trim, v_tgt_kph * 0.86)
+                # Steering recovery can imply an impossible turn radius.
+                # Keep obstacle and slip limits independent of this floor.
+                if (11415 <= self.s[i0] < 11485 and 1.8 <= dist_err < 4.5
+                        and self.mu >= .70 and abs(yaw_rate) < .8 and v_kph < 110):
+                    trim = max(trim, v_tgt_kph * .90)
                 v_tgt_kph = min(v_tgt_kph, trim)
         if v_obs_cap is not None:
             v_obs_near = float(np.min(v_obs_cap[:3]))

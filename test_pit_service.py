@@ -24,6 +24,25 @@ class TestPitService(unittest.TestCase):
         self.assertEqual(plan["target_fuel_pct"], 0.0)
 
 
+    def test_rolling_exit_keeps_driver_session(self):
+        from unittest.mock import Mock, patch, call
+        import sys
+        from pit_service import execute_pit_stop
+        tel, menu = Mock(), Mock()
+        entry = dict(fuel_pct=8, speed_kph=70, on_track=True)
+        packets = [entry, entry, dict(entry, speed_kph=0, fuel_pct=94),
+                   dict(entry, speed_kph=55, fuel_pct=100)]
+        tel.wait_fresh.side_effect = [(p, True) for p in packets]
+        with patch.dict(sys.modules, {"menu": menu, "video": Mock()}), \
+             patch("async_runner.capture_obs_frame", return_value=(1, None)), \
+             patch("pit_service.pit_autodrive_active", return_value=True), \
+             patch("pit_service.time.sleep"):
+            result = execute_pit_stop("mock", 4, fuel_per_lap=33, telemetry=tel,
+                                      unpause_first=False, pause_on_exit=False)
+        self.assertTrue(result["rolling_exit"])
+        self.assertEqual(menu.press.call_args_list, [call("up"), call("cross")])
+        tel.close.assert_not_called()
+
     def test_r92cp_three_laps_left_target(self):
         plan = plan_pit_service(fuel_pct=7.0, laps_left=3, fuel_per_lap=23.0, reserve_pct=6.0)
         self.assertTrue(plan["change_tires"])

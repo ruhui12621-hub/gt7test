@@ -26,3 +26,18 @@ class TestRankGuard(unittest.TestCase):
     def test_transient_loss(self):
         for i in range(10, 40):
             self.assertFalse(self.guard.update(i / 10, i, 15 if i % 7 == 0 else 16))
+
+    def test_pit_approach_and_rolling_exit(self):
+        for i in range(10, 31):
+            self.assertFalse(self.guard.update(i / 10, i, 16, pit_approach=True))
+        self.assertIsNone(self.guard.best)
+        self.guard.pit_exit(60.0)
+        for i in range(600, 900):
+            self.assertFalse(self.guard.update(i / 10, i, 17))
+        self.assertIsNone(self.guard.best)
+        for i in range(900, 910):
+            self.assertFalse(self.guard.update(i / 10, i, 18))
+        self.assertEqual(self.guard.best, 18)
+        for i in range(910, 920):
+            self.assertFalse(self.guard.update(i / 10, i, 19))
+        self.assertTrue(self.guard.update(92.0, 920, 19))

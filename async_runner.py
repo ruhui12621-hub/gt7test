@@ -147,7 +147,18 @@ class RankGuard:
     def __init__(self):
         self.best = self.candidate = self.loss = self.last_valid = self.seq = None
 
-    def update(self, t, seq, rank):
+        self.quiet_until = 0.0
+
+    def pit_exit(self, t):
+        self.quiet_until = t + 30.0
+        self.best = self.loss = self.candidate = self.last_valid = None
+
+    def update(self, t, seq, rank, *, pit_approach=False):
+        if pit_approach or t < self.quiet_until:
+            # Do not carry a pre-service baseline or pending loss into racing.
+            self.best = self.loss = self.candidate = self.last_valid = None
+            self.seq = seq
+            return False
         if seq == self.seq or not 1 <= rank <= 20:
             return False
         self.seq = seq
@@ -185,11 +196,32 @@ class _VisionProcessor:
         self._last_hud_t = None
         self._rem_time_s = -1.0
         self._rem_buf = []
+        self._rem_seen = None
         self._rank = 0
         self._rank_time = -10.0
         self._rank_buf = []
         self._last_save = -1.0
         self._save_idx = 0
+
+    def _update_clock(self, t, raw):
+        # Vote on the finish timestamp, not the changing seconds digit.
+        self._rem_buf = [(ts, end) for ts, end in self._rem_buf if t - ts < 2.5]
+        if raw is not None:
+            self._rem_buf.append((t, t + raw))
+            self._rem_buf = self._rem_buf[-7:]
+        if self._rem_seen is not None and t - self._rem_seen > 4:
+            self._rem_time_s = -1.0
+            self._rem_seen = None
+        if raw is None or len(self._rem_buf) < 3:
+            return
+        ends = np.array([end for _, end in self._rem_buf])
+        end = float(np.median(ends))
+        if abs(t + raw - end) > 1.2 or np.count_nonzero(abs(ends - end) <= 1.2) < 3:
+            return
+        if self._rem_seen is not None and abs(end - self._rem_seen - self._rem_time_s) > 2:
+            return
+        self._rem_seen = t
+        self._rem_time_s = max(0.0, round(end - t))
 
     def process(self, seq, im, t, v_kph, k_cur, k_ahd, room_l, room_r):
         lat_bias, gas_cap, brk_min, mode = (0.0, 255, 0, "clear")
@@ -238,15 +270,7 @@ class _VisionProcessor:
         pit_mod = pit_autodrive_active(im)
         bcam = is_bumper_cam(im)
         mfd = detect_mfd_page(im)
-        rem_s = read_remaining_time_s(im)
-        if rem_s is not None:
-            self._rem_buf.append(rem_s)
-            if len(self._rem_buf) > 7:
-                self._rem_buf.pop(0)
-            if len(self._rem_buf) >= 3:
-                med = float(np.median(self._rem_buf))
-                if self._rem_time_s < 0 or abs(med - self._rem_time_s) < 90.0:
-                    self._rem_time_s = med
+        self._update_clock(t, read_remaining_time_s(im))
 
         rk = read_race_rank(im)
         if t - self._rank_time > 0.4:
@@ -551,7 +575,9 @@ def run_60hz_session(
     one_lap=True,
     rolling_start=False,
     auto_strategy=True,
-    fuel_per_lap=28.0,
+    fuel_per_lap=None,
+    initial_fm=1,
+    pit_exit_grace=False,
     total_laps=0,
     pit_in=False,
     pit_laps_left=3,
@@ -586,6 +612,7 @@ def run_60hz_session(
     stop_file = root / "stoprun"
     stop_file.write_text("run")
 
+    plan_fpl = 28.0
     # Optional per-car auto-calibrated profile JSON
     steer_v_knots, steer_s_knots, acc_v_knots, acc_a_knots, speed_caps, latency_s = None, None, None, None, None, 0.16
     if profile_path is not None and Path(profile_path).exists():
@@ -594,7 +621,7 @@ def run_60hz_session(
         v_top = float(prof.get("v_top_kph", v_top))
         brake_scale = float(prof.get("brake_scale", brake_scale))
         grip_scale = float(prof.get("grip_scale", grip_scale))
-        fuel_per_lap = float(prof.get("fuel_per_lap_fm1", fuel_per_lap))
+        plan_fpl = float(prof.get("fuel_per_lap_fm1", plan_fpl))
         latency_s = float(prof.get("latency_s", 0.16))
         if "steer_v_knots" in prof and "steer_s_knots" in prof:
             steer_v_knots = prof["steer_v_knots"]
@@ -655,7 +682,10 @@ def run_60hz_session(
     if auto_ilc_loop:
         one_lap = False
         auto_strategy = False
-    race_plan = plan_race_stints(fuel_per_lap, total_laps=eff_total_laps) if auto_strategy else None
+    # The existing pit schedule uses the vehicle profile. A measured
+    # burn override changes live FM decisions, not the first pit lap.
+    fuel_per_lap = plan_fpl if fuel_per_lap is None else float(fuel_per_lap)
+    race_plan = plan_race_stints(plan_fpl, total_laps=eff_total_laps) if auto_strategy else None
     if race_plan is not None:
         print("AUTO_STRATEGY:", race_plan["summary"], flush=True)
 
@@ -679,7 +709,7 @@ def run_60hz_session(
     auto_pit_active = bool(pit_in)
     auto_pit_laps_left = int(pit_laps_left)
     live_fpl = float(fuel_per_lap)
-    current_fm = 1
+    current_fm = initial_fm
     on_fuel_page = False
     on_track_t0 = None
     cam_bad_since = None
@@ -691,6 +721,8 @@ def run_60hz_session(
     start_fuel_s = None
     last_fm_check_t = -10.0
     last_fm_switch_t = -30.0
+    fm_change_ok = False
+    last_page_t = -10.0
     wear_pit_streak = 0
     tot_laps_cand = None
     tot_laps_streak = 0
@@ -699,6 +731,8 @@ def run_60hz_session(
     pit_exit_merge_end_s = None
     pit_exit_merge_lap = -1
     pit_state = {}
+    serviced_lap = -1
+    exit_t = -100.0
     cmd = (0, 0, 0)
     ticks = 0
     # Zero-blackout in-drive button pulse queue: list of (button_or_None, remaining_ticks)
@@ -731,7 +765,7 @@ def run_60hz_session(
                     "t", "s_m", "x", "z", "vx", "vz", "speed_kph", "yaw_rate",
                     "front_slip", "rear_slip", "steer", "gas", "brake", "lat_err",
                     "mu", "fuel_pct", "tire_wear", "wetness", "mpc_mode", "lap", "car_id", "y",
-                    "rank", "best_rank", "remaining_s", "bumper", "frame", "fm", "obs_ds", "obs_dy", "obs_active", "mfd",
+                    "rank", "best_rank", "remaining_s", "bumper", "frame", "fm", "obs_ds", "obs_dy", "obs_active", "mfd", "v_target", "mu_eff", "brake_min",
                 ])
                 while True:
                     drive_btn_ok = sender.supports_button
@@ -759,6 +793,8 @@ def run_60hz_session(
                         continue
                     if on_track_t0 is None:
                         on_track_t0 = t
+                        if pit_exit_grace:
+                            guard.pit_exit(t)
                     on_track_elapsed = t - on_track_t0
 
                     vis = vis_worker.snapshot()
@@ -773,7 +809,7 @@ def run_60hz_session(
                     # Wait until on_track_elapsed >= 6.0s (rolling) / 2.0s (resume), require 1.5s continuous non-bumper,
                     # and space R1 taps by >= 1.2s so GT7 + 15 Hz VisionWorker settle before re-evaluating.
                     cam_wait_s = 6.0 if rolling_start else 2.0
-                    if vis.frame_seq > 0 and on_track_elapsed >= cam_wait_s and not auto_pit_active:
+                    if vis.frame_seq > 0 and on_track_elapsed >= cam_wait_s and not pit_state.get("udp_pit") and not vis.pit_modal:
                         if vis.bumper_cam:
                             cam_bad_since = None
                             cam_r1_tries = 0
@@ -853,12 +889,13 @@ def run_60hz_session(
                                 g_u = min(g_u, 130)
 
                     cmd = (s_u, g_u, b_u)
-                    if not auto_pit_active and u_info["dist_err"] > 5.0:
+                    if not pit_state.get("udp_pit") and u_info["dist_err"] > 5.0:
                         # Regain the road without full throttle on the grass.
                         cap = 0 if pkt["speed_kph"] > 56 else 90
                         cmd = (s_u, min(g_u, cap), b_u)
                     s_m = u_info["s_m"]
                     if (stop_on_overtaken and on_track_elapsed > 4 and 300 < s_m < 13100
+                            and not pit_state.get("udp_pit") and not (t - exit_t < 20 and s_m < 650)
                             and u_info["dist_err"] > 7 and not vis.pit_modal):
                         if off_since is None:
                             off_since = t
@@ -876,7 +913,7 @@ def run_60hz_session(
                         and pit_exit_merge_lap != cur_lap_id
                         and 350.0 <= s_m <= 900.0
                         and u_info["dist_err"] > 2.5
-                        and t < 3.0
+                        and (t < 3.0 or t - exit_t < 20)
                     ):
                         pit_exit_merge_end_s = s_m + 300.0
                         pit_exit_merge_lap = cur_lap_id
@@ -921,6 +958,7 @@ def run_60hz_session(
                         elif (
                             start_fuel_pct is not None
                             and start_fuel_s is not None
+                            and current_fm == 1 and last_fm_switch_t < 0
                             and (s_m - start_fuel_s) >= 7000
                             and start_fuel_pct > pkt["fuel_pct"] + 4.0
                         ):
@@ -940,7 +978,7 @@ def run_60hz_session(
                                 if tot_laps_streak >= 3:
                                     eff_total_laps = new_tot
                                     tot_laps_streak = 0
-                                    race_plan = plan_race_stints(live_fpl, total_laps=eff_total_laps)
+                                    race_plan = plan_race_stints(plan_fpl, total_laps=eff_total_laps)
                                     print(
                                         f"AUTO_TOTAL_LAPS={eff_total_laps} rem={vis.rem_time_s:.0f}s -> {race_plan['summary']}",
                                         flush=True,
@@ -949,6 +987,8 @@ def run_60hz_session(
                                 tot_laps_streak = 0
 
                         pit_lap = race_plan["pit_lap"]
+                        if serviced_lap >= 0:
+                            pit_lap = None
                         if pit_lap is not None and cur_lap < pit_lap:
                             laps_after = pit_lap - cur_lap
                         elif pit_lap is not None and cur_lap == pit_lap:
@@ -963,14 +1003,14 @@ def run_60hz_session(
                             wear_pit_streak += 1
                         else:
                             wear_pit_streak = 0
-                        if wear_pit_streak >= 5 and not auto_pit_active and cur_lap < eff_total_laps:
+                        if wear_pit_streak >= 5 and t - exit_t > 50 and not auto_pit_active and cur_lap < eff_total_laps:
                             auto_pit_active = True
                             auto_pit_laps_left = max(1, eff_total_laps - cur_lap)
                             print(f"AUTO_STRATEGY_TIRE_PIT lap={cur_lap} front_wear={vis.front_wear:.2f}", flush=True)
 
                         tgt_fm, must_pit = recommend_live_fm(pkt["fuel_pct"], s_m, laps_after, live_fpl)
                         # Allow up to FM4 with zero-blackout drive+button to unlock true 1-stop (3L+4L) + lower tire wear
-                        tgt_fm = min(int(tgt_fm), 4)
+                        tgt_fm = min(int(tgt_fm), 6 if serviced_lap >= 0 or cur_lap >= 4 else 4)
                         # Unlatch pit-in if countdown OCR later confirms this is the final lap (e.g. rem < 180s)
                         is_final_lap_by_clock = (vis.rem_time_s >= 0.0 and vis.rem_time_s < 180.0)
                         if auto_pit_active and (cur_lap >= eff_total_laps or is_final_lap_by_clock) and not pit_state.get("udp_pit"):
@@ -990,27 +1030,32 @@ def run_60hz_session(
                             and (t - last_fm_switch_t) >= 25.0
                             and (tgt_fm > current_fm or (t - last_fm_switch_t) >= 45.0)
                         )
-                        if fm_change_ok and abs(udp_drv.kappa[idx]) < 0.0018 and pkt["speed_kph"] > 150.0:
-                            # Only switch FM mid-race when zero-blackout drive+button is supported!
-                            # Closing the driver mid-race causes 2.3s control blackouts (catastrophic off-tracks).
-                            if drive_btn_ok and not btn_queue:
-                                if vis.mfd_page != "fuel_map":
-                                    btn_queue.extend([("left", 5), (None, 12)])
-                                else:
-                                    step_btn = "up" if tgt_fm > current_fm else "down"
-                                    for _ in range(abs(tgt_fm - current_fm)):
-                                        btn_queue.extend([(step_btn, 5), (None, 10)])
-                                    current_fm = tgt_fm
-                                    last_fm_switch_t = t
-                                    print(f"AUTO_STRATEGY_FM_ZERO_BLACKOUT lap={cur_lap} fm={current_fm} fuel={pkt['fuel_pct']:.1f}%", flush=True)
+                    # Evaluate straight availability every tick. Sampling only
+                    # once per four seconds misses short straights between bends.
+                    if (fm_change_ok and t - last_page_t >= 1.3 and not pit_state.get("udp_pit")
+                            and vis.bumper_cam and abs(udp_drv.kappa[idx]) < 0.0022
+                            and pkt["speed_kph"] > 145.0 and cmd[2] == 0):
+                        # Only switch FM mid-race when zero-blackout drive+button is supported!
+                        # Closing the driver mid-race causes 2.3s control blackouts (catastrophic off-tracks).
+                        if drive_btn_ok and not btn_queue:
+                            last_page_t = t
+                            if vis.mfd_page != "fuel_map":
+                                btn_queue.extend([("left", 5), (None, 12)])
+                            else:
+                                step_btn = "up" if tgt_fm > current_fm else "down"
+                                for _ in range(abs(tgt_fm - current_fm)):
+                                    btn_queue.extend([(step_btn, 5), (None, 10)])
+                                current_fm = tgt_fm
+                                fm_change_ok = False
+                                last_fm_switch_t = t
+                                print(f"AUTO_STRATEGY_FM_ZERO_BLACKOUT lap={cur_lap} fm={current_fm} fuel={pkt['fuel_pct']:.1f}%", flush=True)
 
                     # Pit lane handover
                     if auto_pit_active:
                         if s_m >= 13150 and vis.pit_modal:
                             print("pit_menu_detected", round(t, 2), round(s_m, 1), flush=True)
                             pit_handover = True
-                            break
-                        if (
+                        elif (
                             pit_wps is not None
                             and (s_m >= 12700 or pit_state.get("udp_pit"))
                             and np.hypot(pit_wps[:, 0] - pkt["x"], pit_wps[:, 1] - pkt["z"]).min() < 35.0
@@ -1024,9 +1069,41 @@ def run_60hz_session(
                             if pkt["speed_kph"] < 5.0 and np.hypot(pit_wps[-1, 0] - pkt["x"], pit_wps[-1, 1] - pkt["z"]) < 25.0:
                                 print("pit_autodrive_reached", round(t, 2), flush=True)
                                 pit_handover = True
-                                break
+                    if pit_handover:
+                        # Keep the vision worker and UDP socket alive. Release
+                        # the drive pipe only while pit service owns the pad.
+                        sender.stop()
+                        driver.close()
+                        btn_queue.clear()
+                        cf.flush()
+                        pit_handover = False
+                        fill = max(4, auto_pit_laps_left) if cur_lap_id <= 3 else max(1, auto_pit_laps_left)
+                        plan = execute_pit_stop(
+                            tel_ip=telemetry_ip, telemetry=tel, laps_left=fill,
+                            tire_right_taps=pit_tire_taps, change_tires=True,
+                            fuel_per_lap=live_fpl, reserve_pct=6.0, save_dir=root,
+                            unpause_first=False, pause_on_exit=False,
+                        )
+                        if not plan.get("rolling_exit"):
+                            print("PIT_SERVICE_TIMEOUT", flush=True)
+                            break
+                        driver.__enter__()
+                        sender = _AsyncDriverSender(driver, supports_button=drive_btn_ok)
+                        serviced_lap = cur_lap_id
+                        auto_pit_active = fm_change_ok = False
+                        pit_state.clear()
+                        udp_drv.idx = None
+                        start_fuel_pct = start_fuel_s = off_since = cam_bad_since = None
+                        wear_pit_streak = 0
+                        exit_t = time.monotonic() - t0
+                        last_fm_check_t = last_fm_switch_t = exit_t
+                        guard.pit_exit(exit_t)
+                        continue
 
-                    if stop_on_overtaken and not vis.pit_modal and guard.update(t, vis.frame_seq, vis.rank):
+                    approach = auto_pit_active and (s_m >= 12500 or bool(pit_state.get("udp_pit")))
+                    if stop_on_overtaken and guard.update(
+                        t, vis.frame_seq, vis.rank if not vis.pit_modal else 0, pit_approach=approach
+                    ):
                         overtaken_info = dict(best_rank=guard.best, cur_rank=vis.rank,
                                               t=round(t, 2), s_m=round(float(s_m), 1),
                                               v_kph=round(float(pkt['speed_kph']), 1))
@@ -1174,6 +1251,7 @@ def run_60hz_session(
                         f"{pkt.get('y', 0.0):.3f}",
                         vis.rank, guard.best or 0, vis.rem_time_s, int(vis.bumper_cam), vis.frame_seq,
                         current_fm, round(vis.obs_ds, 2), round(vis.obs_dy, 2), int(vis.obs_active), vis.mfd_page,
+                        round(u_info.get("v_tgt", 0), 2), round(u_info.get("mu", live_mu), 3), raw_brk_min,
                     ])
                     if ticks % 120 == 0:
                         cf.flush()
@@ -1203,26 +1281,12 @@ def run_60hz_session(
             vis_worker.stop()
             if tel_obj is None:
                 tel.close()
-        if pit_handover and telemetry_ip:
-            # Fill full tank (laps_left >= 4) at mid-race pit stop (lap <= 3) to guarantee a true 1-stop,
-            # but on late-race emergency pits only fill the exact remaining laps!
-            pit_laps_fill = max(4, auto_pit_laps_left) if (start_lap or 1) <= 3 else max(1, auto_pit_laps_left)
-            execute_pit_stop(
-                tel_ip=telemetry_ip,
-                laps_left=pit_laps_fill,
-                tire_right_taps=pit_tire_taps,
-                change_tires=True,
-                fuel_per_lap=live_fpl,
-                reserve_pct=6.0,
-                save_dir=root,
-                unpause_first=False,
-            )
 
     return {
         "ticks": ticks,
         "elapsed_s": time.monotonic() - t0,
         "csv_path": csv_path,
-        "pit_handover": pit_handover,
+        "pit_handover": serviced_lap >= 0,
         "overtaken": overtaken_info,
         "ilc_history": ilc_history,
     }
@@ -1243,9 +1307,11 @@ if __name__ == "__main__":
     p.add_argument("--one-lap", action="store_true")
     p.add_argument("--rolling-start", action="store_true")
     p.add_argument("--auto-strategy", action="store_true")
-    p.add_argument("--fuel-per-lap", type=float, default=28.0)
+    p.add_argument("--fuel-per-lap", type=float, help="Override measured FM1 consumption for live strategy")
+    p.add_argument("--initial-fm", type=int, choices=range(1, 7), default=1)
     p.add_argument("--total-laps", type=int, default=0, help="0 = auto-deduce from 30-min countdown HUD")
     p.add_argument("--pit-in", action="store_true")
+    p.add_argument("--pit-exit-grace", action="store_true", help="Ignore rank losses for 30 s on a pit-related resume")
     p.add_argument("--pit-laps-left", type=int, default=3)
     p.add_argument("--pit-tire-taps", type=int, default=1)
     p.add_argument("--profile", type=Path, default=None)
@@ -1259,7 +1325,7 @@ if __name__ == "__main__":
         v_top=a.v_top, grip_scale=a.grip_scale, brake_scale=a.brake_scale,
         steer_scale=a.steer_scale, tire=a.tire, auto_mu=a.auto_mu,
         one_lap=a.one_lap, rolling_start=a.rolling_start,
-        auto_strategy=a.auto_strategy, fuel_per_lap=a.fuel_per_lap,
+        auto_strategy=a.auto_strategy, fuel_per_lap=a.fuel_per_lap, initial_fm=a.initial_fm, pit_exit_grace=a.pit_exit_grace,
         total_laps=a.total_laps, pit_in=a.pit_in, pit_laps_left=a.pit_laps_left,
         pit_tire_taps=a.pit_tire_taps, profile_path=a.profile, use_mpc=not a.stanley,
         stop_on_overtaken=a.stop_on_overtaken, auto_ilc_loop=a.auto_ilc_loop,
