@@ -180,10 +180,19 @@ class RankGuard:
         return False
 
 
+def yellow_flag(im):
+    """Two yellow end caps on the GT7 caution banner at 960x540."""
+    for x in (347, 607):
+        b, g, r = im[70:84, x:x+6].mean(axis=(0, 1))
+        if min(g, r) < 95 or abs(r - g) > 32 or b > .42 * min(r, g):
+            return False
+    return True
+
+
 class _VisionProcessor:
     """Shared stateful 15-20 Hz HUD + TrafficMPC processor (used by both thread and process workers)."""
 
-    def __init__(self, traffic_mpc=None, save_dir=None, save_hz=1.0):
+    def __init__(self, traffic_mpc=None, save_dir=None, save_hz=1.0, resume_hud=None):
         self.traffic_mpc = traffic_mpc
         self.save_dir = Path(save_dir) if save_dir else None
         self.save_hz = float(save_hz)
@@ -193,6 +202,10 @@ class _VisionProcessor:
         self._wet_buf = []
         self._wear_buf = []
         self._fwear_buf = []
+        if resume_hud is not None:
+            if len(resume_hud) != 3 or not all(0 <= x <= 1 for x in resume_hud):
+                raise ValueError("Expected wetness, max wear and front wear fractions")
+            self._smooth_wet, self._smooth_wear, self._smooth_front_wear = resume_hud
         self._last_hud_t = None
         self._rem_time_s = -1.0
         self._rem_buf = []
@@ -294,6 +307,15 @@ class _VisionProcessor:
             if (self.traffic_mpc is not None and hasattr(self.traffic_mpc, "obstacle_state"))
             else {}
         )
+        if bcam and yellow_flag(im):
+            # Hold the line and leave room to slow without reducing any
+            # collision-avoidance braking requested by TrafficMPC.
+            lat_bias, mode = 0.0, "yellow"
+            gap = obs_st.get("ds", 85.0) if obs_st.get("active") else 85.0
+            close = gap < max(10.0, .38 * v_kph)
+            gas_cap = min(gas_cap, 0 if close else 108)
+            if close and v_kph > 3.6 * obs_st.get("v_obs", 60) + 3:
+                brk_min = max(brk_min, 112)
         return VisionSnapshot(
             lat_bias_m=float(lat_bias),
             gas_cap=int(gas_cap),
@@ -330,7 +352,7 @@ def _set_process_priority_win32(priority_class):
         pass
 
 
-def _vision_process_main(nav_buf, snap_num, snap_mode, snap_mfd, stop_ev, save_dir_str, save_hz, video_mod_name, extra_paths):
+def _vision_process_main(nav_buf, snap_num, snap_mode, snap_mfd, stop_ev, save_dir_str, save_hz, video_mod_name, extra_paths, resume_hud=None):
     """Isolated OS process running 15-20 Hz OpenCV + PyTorch vision with zero GIL contention."""
     for p in extra_paths:
         if p and p not in sys.path:
@@ -345,7 +367,7 @@ def _vision_process_main(nav_buf, snap_num, snap_mode, snap_mfd, stop_ev, save_d
     import importlib
     video_mod = importlib.import_module(video_mod_name)
     traffic_mpc = TrafficMPC(load_default_detector())
-    proc = _VisionProcessor(traffic_mpc=traffic_mpc, save_dir=save_dir_str, save_hz=save_hz)
+    proc = _VisionProcessor(traffic_mpc=traffic_mpc, save_dir=save_dir_str, save_hz=save_hz, resume_hud=resume_hud)
     t0 = time.monotonic()
     last_seq = -1
     while not stop_ev.is_set():
@@ -391,7 +413,8 @@ def _vision_process_main(nav_buf, snap_num, snap_mode, snap_mfd, stop_ev, save_d
 class ProcessVisionWorker:
     """Isolated-process 15-20 Hz vision worker: completely eliminates Python GIL contention."""
 
-    def __init__(self, save_dir=None, save_hz=1.0, video_mod_name="video"):
+    def __init__(self, save_dir=None, save_hz=1.0, video_mod_name="video", resume_hud=None):
+        self._resume_hud = resume_hud
         self._ctx = mp.get_context("spawn")
         self._nav_buf = self._ctx.Array("d", [100.0, 0.0, 0.0, 3.2, 3.2])
         self._snap_num = self._ctx.Array(
@@ -456,6 +479,7 @@ class ProcessVisionWorker:
                 self._save_hz,
                 self._video_mod_name,
                 tuple(sys.path),
+                self._resume_hud,
             ),
             name="VisionProcess",
             daemon=True,
@@ -474,9 +498,9 @@ class ProcessVisionWorker:
 class VisionWorker:
     """In-process threaded 15-20 Hz vision worker (fallback for mock video_mod in unit tests)."""
 
-    def __init__(self, capture_fn, traffic_mpc=None, save_dir=None, save_hz=1.0):
+    def __init__(self, capture_fn, traffic_mpc=None, save_dir=None, save_hz=1.0, resume_hud=None):
         self.capture_fn = capture_fn
-        self._proc = _VisionProcessor(traffic_mpc=traffic_mpc, save_dir=save_dir, save_hz=save_hz)
+        self._proc = _VisionProcessor(traffic_mpc=traffic_mpc, save_dir=save_dir, save_hz=save_hz, resume_hud=resume_hud)
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._snap = VisionSnapshot()
@@ -592,8 +616,12 @@ def run_60hz_session(
     menu_mod=None,
     video_mod=None,
     tel_obj=None,
+    resume_hud=None,
 ):
     """Run a decoupled 60 Hz UDP closed-loop session with isolated-process 15 Hz vision."""
+    if resume_hud is not None:
+        if rolling_start or len(resume_hud) != 3 or not all(0 <= x <= 1 for x in resume_hud):
+            raise ValueError("Use three HUD fractions on a resume only")
     use_process_vision = (video_mod is None)
     if menu_mod is None:
         import menu as menu_mod
@@ -667,7 +695,7 @@ def run_60hz_session(
         except Exception:
             _winmm = None
     if use_process_vision:
-        vis_worker = ProcessVisionWorker(save_dir=root, save_hz=1.0, video_mod_name="video")
+        vis_worker = ProcessVisionWorker(save_dir=root, save_hz=1.0, video_mod_name="video", resume_hud=resume_hud)
     else:
         traffic_mpc = TrafficMPC(load_default_detector())
         vis_worker = VisionWorker(
@@ -675,6 +703,7 @@ def run_60hz_session(
             traffic_mpc=traffic_mpc,
             save_dir=root,
             save_hz=1.0,
+            resume_hud=resume_hud,
         )
 
     auto_total_laps = (total_laps <= 0)
@@ -795,6 +824,8 @@ def run_60hz_session(
                     if on_track_t0 is None:
                         on_track_t0 = t
                         if pit_exit_grace:
+                            exit_t = t
+                            serviced_lap = max(1, int(pkt["lap"]) - 1)
                             guard.pit_exit(t)
                     on_track_elapsed = t - on_track_t0
 
@@ -1322,6 +1353,7 @@ if __name__ == "__main__":
     p.add_argument("--fuel-per-lap", type=float, help="Override measured FM1 consumption for live strategy")
     p.add_argument("--initial-fm", type=int, choices=range(1, 7), default=1)
     p.add_argument("--total-laps", type=int, default=0, help="0 = auto-deduce from 30-min countdown HUD")
+    p.add_argument("--resume-hud", type=float, nargs=3, metavar=("WET", "WEAR", "FRONT"), help="Seed filtered HUD fractions from a verified pause")
     p.add_argument("--pit-in", action="store_true")
     p.add_argument("--pit-exit-grace", action="store_true", help="Ignore rank losses for 30 s on a pit-related resume")
     p.add_argument("--pit-laps-left", type=int, default=3)
@@ -1341,5 +1373,5 @@ if __name__ == "__main__":
         total_laps=a.total_laps, pit_in=a.pit_in, pit_laps_left=a.pit_laps_left,
         pit_tire_taps=a.pit_tire_taps, profile_path=a.profile, use_mpc=not a.stanley,
         stop_on_overtaken=a.stop_on_overtaken, auto_ilc_loop=a.auto_ilc_loop,
-        max_ilc_laps=a.max_ilc_laps,
+        max_ilc_laps=a.max_ilc_laps, resume_hud=a.resume_hud,
     )

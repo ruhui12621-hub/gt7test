@@ -60,8 +60,8 @@ $common = @('--telemetry', $env:PS5_IP, '--track-map', 'track_udp_r34_ilc.npz',
 python -u async_runner.py $run @common --initial-fm 1 --rolling-start 2>&1 | Tee-Object "$run.log"
 ```
 
-- **普通续跑**　重新生成 `$run`，复用 `$common`，去掉 `--rolling-start`。`--initial-fm` 必须与实际燃油图一致，取值 1 至 6。重启会重置名次基准、磨损滤波、油耗估计和已进站标记。
-- **进站相关误停**　确认是进出站掉位导致的旧暂停，核对“继续”后直接续跑，附加 `--pit-exit-grace`。普通掉位不可加此参数。
+- **普通续跑**　重新生成 `$run`，复用 `$common`，去掉 `--rolling-start`。`--initial-fm` 必须与实际燃油图一致，取值 1 至 6。重启会重置名次基准、油耗估计和已进站标记。可用 `--resume-hud 0.395 0.667 0.667` 传入已核实的路面湿度、四轮最大磨损和前轮最大磨损，三项均为 0 到 1 的比例。示例数值只适用于对应的暂停状态。换胎后不得沿用旧胎磨损。
+- **进站相关误停**　确认是进出站掉位导致的旧暂停，核对“继续”后直接续跑，附加 `--pit-exit-grace`，恢复并线控制、已进站标记和 30 秒名次静默期。普通掉位不可加此参数。
 - **圈数和油量**　`--total-laps 0` 先按 7 圈规划，再依据倒计时调整。正整数固定规划圈数。`--fuel-per-lap` 以油箱百分比指定 FM1 单圈消耗，用于实时策略。初始进站规划仍读取车辆配置。`--seconds` 限制程序运行时间，不能据此认定比赛结束。
 - **主动停止**　在另一终端将 `$run` 指向实际运行目录，执行 `Set-Content -LiteralPath (Join-Path $run 'stoprun') -Value 'stop' -Encoding ascii`。主循环读取后退出并尝试暂停。站内服务期间要等控制返回主循环。等待进程退出，再用第二节检查 `paused=True`。不要反复发送 Options。
 
@@ -83,7 +83,7 @@ python -u async_runner.py $run @common --initial-fm 1 --rolling-start 2>&1 | Tee
 | `PIT_TIRE_UNVERIFIED` 或缺失确认日志 | 尚无充分证据。检查原始画面和四轮读数，不能把加满油、HUD 消失、滤波归零或按键回执当作换胎成功。 |
 | `PIT_MODAL_TIMEOUT` / `PIT_SERVICE_TIMEOUT` | 进站流程未能正常交还控制。核对实际菜单、控制器和 UDP 暂停标志后再处理。 |
 
-选胎识别针对 IM 菜单布局。更换轮胎种类、视角或 HUD 布局后，先用保存的画面验证识别。胎条从上往下变红。`mfd_nav.detect_tire_wear` 返回左前、右前、左后、右后四轮读数。**新版选胎与出站复核已有自动化测试，完整实机换胎流程仍待验证。**
+选胎识别针对 IM 菜单布局。更换轮胎种类、视角或 HUD 布局后，先用保存的画面验证识别。胎条从上往下变红。`mfd_nav.detect_tire_wear` 返回左前、右前、左后、右后四轮读数。在“不更换”仍显示白底的布局中，同时核对 IM 外框、指针、绿色标志，并排除下方指针。已用实机进站录像复核识别结果，修正后全自动进站仍待实机复跑。
 
 ## 5. 复盘与维护
 

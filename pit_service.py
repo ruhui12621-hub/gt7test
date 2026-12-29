@@ -44,15 +44,26 @@ def im_selected(im):
     if im is None or im.shape != (540, 960, 3):
         return False
     gray = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)
-    if np.median(gray[488:516, 420:540]) > 150:
-        return False
     tiles = [np.median(gray[395:461, x-43:x+43]) for x in (280, 380, 480, 580, 680)]
+    if max(tiles[:3] + tiles[4:]) >= 130:
+        return False
+    if np.median(gray[488:516, 420:540]) > 150:
+        # The white lower pill stays visible even after moving up. Confirm
+        # the IM outline, pointer and green icon together, with no cursor
+        # remaining on the pill. Other layouts must fail closed.
+        rim = (gray[392, 536:624], gray[464, 536:624],
+               gray[396:460, 530], gray[396:460, 629])
+        b, g, r = cv2.split(im[414:435, 568:592].astype(np.int16))
+        return bool(min(np.mean(edge) for edge in rim) > 130
+                    and np.count_nonzero(gray[429:443, 580:595] > 210) >= 45
+                    and np.count_nonzero(gray[480:503, 475:496] > 230) < 25
+                    and np.count_nonzero((g > b + 35) & (g > r + 20)) >= 15)
     # Some HUD themes leave the selected card dark and highlight
     # only the cursor. Accept a bright triangular pointer on the IM
     # card ONLY when the unselected lower pill has gone dark.
     pointer = gray[435:465, 570:604]
     cursor_on_im = np.count_nonzero(pointer > 216) > 78
-    return (tiles[3] > 155 or cursor_on_im) and max(tiles[:3] + tiles[4:]) < 130
+    return bool(tiles[3] > 155 or cursor_on_im)
 
 
 def verify_tire_change(before, after):

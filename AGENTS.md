@@ -4,6 +4,10 @@ Any AI agent opening this repository MUST follow these workflow, verification, a
 
 Read [HANDOFF.md](HANDOFF.md) first for program setup, verification, pit handling and diagnostics. Never start the runner just to inspect game state.
 
+## 每次修复后同步到 GitHub
+
+每完成一次修复，立即执行第 4 节的全部验证。验证通过后，单独提交该次修复所需的代码、测试和文档，并推送到 GitHub 的 `origin/main`，不要等到比赛结束或积累多个修复后再推送。推送后用 `git ls-remote origin refs/heads/main` 核对远端提交与本地 `git rev-parse HEAD` 一致。同步失败时保留本地改动，排查并重试，未核实前不得声称已同步。不要强制推送，不要提交原始遥测、采集帧、运行日志、密钥或无关改动。
+
 ## 0. Companion Repositories (Input & Capture Stack)
 When investigating controller latency, Named Pipe `menu.Driver()` IPC, OBS frame capture, or Chiaki UDP feedback transmission, refer directly to these upstream source repositories (no need to ask the user for locations):
 - **ChiakiForge (Windows Bundle, Named Pipe `api/menu.py`, OBS `api/forge-frame.c` / `api/video.py`)**: https://github.com/ruhui12621-hub/ChiakiForge
