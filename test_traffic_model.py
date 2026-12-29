@@ -89,6 +89,26 @@ class TrafficModelTest(unittest.TestCase):
         self.assertGreater(car.x, 20.0)
         self.assertGreaterEqual(car.width, 60)
 
+    def test_cropped_shadow_is_not_a_car(self):
+        im = _asphalt_frame()
+        im[265:360, 220:448] = 42
+        im[309:350, 220:425] = 16
+        for view in (im, im[:, ::-1]):
+            self.assertIsNone(detect_road_obstacle(view))
+        # A taillight above the same shadow must still trigger detection.
+        im[287:296, 345:366] = (15, 15, 195)
+        self.assertIsNotNone(detect_road_obstacle(im))
+
+    def test_preserve_unlit_vehicle_on_dark_road(self):
+        im = _asphalt_frame()
+        im[265:360, 220:448] = 42
+        im[309:350, 300:425] = 16
+        self.assertIsNotNone(detect_road_obstacle(im))
+        # Visible paint protects a vehicle even if its shadow meets the edge.
+        im[309:350, 220:425] = 16
+        im[292:307, 325:385] = (140, 72, 45)
+        self.assertIsNotNone(detect_road_obstacle(im))
+
     def test_hairpin_yields_instead_of_divebombing_rival(self):
         mpc = TrafficMPC(detector=None)
         im = _asphalt_frame()

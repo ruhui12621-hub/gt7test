@@ -150,7 +150,21 @@ def detect_road_obstacle(frame):
                                     best = Car(float(cx), int(round(w * 1.45)))
                         elif w >= 72 and abs(cx) <= 135.0 and low_dark >= 5.0 and seg_non >= 24.0:
                             # Close-range daylight / braking-zone fallback for non-braking cars
-                            if dark_y >= 30.0:
+                            # In rain, a cropped wall or a tree shadow can look like a
+                            # car. Only reject unlit, nearly monochrome patches continuing
+                            # into the masked edge. Preserve isolated dark car silhouettes.
+                            edge = None
+                            if i == 75:
+                                edge = dark[20:85, :i]
+                            elif j == n - 75:
+                                edge = dark[20:85, j:]
+                            edge_shadow = False
+                            if edge is not None and seg_tail == 0 and edge.mean() > .18:
+                                region = hi[15:85, i:j]
+                                chroma = region - lo[15:85, i:j]
+                                edge_shadow = ((region >= 70).mean() < .015
+                                               and (chroma >= 16).mean() < .04)
+                            if dark_y >= 30.0 and not edge_shadow:
                                 sc = w + 2.0 * seg_dark
                                 if sc > best_sc:
                                     best_sc = sc
