@@ -34,3 +34,24 @@ class ResumeTest(unittest.TestCase):
         self.assertTrue(im_selected(im))
         im[482:492, 478:485] = 245
         self.assertFalse(im_selected(im))
+
+
+class FinishTest(unittest.TestCase):
+    def test_confirmed_expiry_then_timing_line(self):
+        from async_runner import _RaceFinishGuard, VisionSnapshot
+        for clock, pos, next_lap, expected in [(0, 13512, 8, True), (1, 13512, 8, False),
+                                                (0, 500, 8, False), (0, 13512, 6, False)]:
+            g = _RaceFinishGuard()
+            for i in range(8):
+                vis = VisionSnapshot(frame_seq=i+1, rem_time_s=clock)
+                self.assertFalse(g.update(.4*i, 7, pos, vis))
+            self.assertEqual(g.update(3, next_lap, 13513, vis), expected)
+
+    def test_unreadable_stale_or_reversed_clock_is_not_finish(self):
+        from async_runner import _RaceFinishGuard, VisionSnapshot
+        for stale, clock in [(True, 0), (False, -1), (False, 10)]:
+            g = _RaceFinishGuard()
+            for i in range(14):
+                vis = VisionSnapshot(frame_seq=1 if stale else i+1, rem_time_s=0 if i<7 else clock)
+                self.assertFalse(g.update(i*.5, 6, 13510, vis))
+            self.assertFalse(g.update(7, 7, 0, vis))

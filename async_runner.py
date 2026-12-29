@@ -180,6 +180,34 @@ class RankGuard:
         return False
 
 
+class _RaceFinishGuard:
+    """Le Mans timed event: expiry alone does not end the current lap."""
+
+    def __init__(self):
+        self.lap = self.seq = self.zero_since = self.last_zero = None
+        self.prev_s = 0.0
+
+    def update(self, t, lap, s_m, vis):
+        # GT7 advances the lap counter just BEFORE the map wraps. Require
+        # a confirmed zero clock on the outgoing lap, away from pit entry.
+        if self.lap is not None and lap != self.lap:
+            if (lap == self.lap + 1 and self.lap >= 5 and self.prev_s >= 13300
+                    and self.zero_since is not None and t - self.last_zero < 2
+                    and self.last_zero - self.zero_since >= 2):
+                return True
+            self.zero_since = self.last_zero = None
+        self.lap, self.prev_s = lap, s_m
+        if vis.frame_seq > 0 and vis.frame_seq != self.seq:
+            self.seq = vis.frame_seq
+            if vis.rem_time_s > 0:
+                self.zero_since = self.last_zero = None
+            elif vis.rem_time_s == 0:
+                if self.last_zero is None or t - self.last_zero > 1:
+                    self.zero_since = t
+                self.last_zero = t
+        return False
+
+
 def yellow_flag(im):
     """Two yellow end caps on the GT7 caution banner at 960x540."""
     for x in (347, 607):
@@ -771,6 +799,8 @@ def run_60hz_session(
     use_event_driven = hasattr(tel, "wait_fresh")
     last_stop_check_t = -1.0
     guard = RankGuard()
+    finish_guard = _RaceFinishGuard() if auto_strategy and auto_total_laps else None
+    finished = False
     off_since = None
     overtaken_info = None
     ilc_lap_buf = []
@@ -928,6 +958,11 @@ def run_60hz_session(
                         cap = 0 if pkt["speed_kph"] > 56 else 90
                         cmd = (s_u, min(g_u, cap), b_u)
                     s_m = u_info["s_m"]
+                    if (finish_guard is not None and not pit_state.get("udp_pit")
+                            and finish_guard.update(t, int(pkt["lap"]), s_m, vis)):
+                        finished = True
+                        print(f"RACE_FINISH lap={int(pkt['lap']) - 1} t={t:.2f}s", flush=True)
+                        break
                     if (stop_on_overtaken and on_track_elapsed > 4 and 300 < s_m < 13100
                             and not pit_state.get("udp_pit") and not (t - exit_t < 20 and s_m < 650)
                             and u_info["dist_err"] > 7 and not vis.pit_modal):
@@ -1318,7 +1353,7 @@ def run_60hz_session(
             except Exception:
                 pass
         try:
-            if ticks > 0 and not pit_handover and not (pkt and pkt.get("paused")):
+            if ticks > 0 and not finished and not pit_handover and not (pkt and pkt.get("paused")):
                 print("Pause request", menu_mod.press("options"), flush=True)
         finally:
             vis_worker.stop()
@@ -1329,6 +1364,7 @@ def run_60hz_session(
         "ticks": ticks,
         "elapsed_s": time.monotonic() - t0,
         "csv_path": csv_path,
+        "finished": finished,
         "pit_handover": serviced_lap >= 0,
         "overtaken": overtaken_info,
         "ilc_history": ilc_history,

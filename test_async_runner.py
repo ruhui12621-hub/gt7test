@@ -78,6 +78,24 @@ class _DummyTel:
 
 
 class TestAsyncRunner(unittest.TestCase):
+    def test_race_finish_releases_driver_without_options(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            s = np.arange(0, 1000, dtype=np.float64)
+            tmap = td / "track.npz"
+            np.savez(tmap, s=s, x=s, z=s*0, kappa=s*0)
+            menu = _DummyMenu()
+            with patch("async_runner._RaceFinishGuard.update", side_effect=[False, True]):
+                result = run_60hz_session(
+                    td / "sess", tmap, seconds=1.0, auto_strategy=True,
+                    total_laps=0, one_lap=False, menu_mod=menu,
+                    video_mod=_DummyVideo(), tel_obj=_DummyTel(),
+                )
+            self.assertTrue(result["finished"])
+            self.assertEqual(menu.presses, ["cross"])
+            self.assertEqual(result["ticks"], 1)
+
     def test_decoupled_60hz_loop_runs_faster_than_vision(self):
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)

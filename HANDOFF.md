@@ -65,6 +65,8 @@ python -u async_runner.py $run @common --initial-fm 1 --rolling-start 2>&1 | Tee
 - **圈数和油量**　`--total-laps 0` 先按 7 圈规划，再依据倒计时调整。正整数固定规划圈数。`--fuel-per-lap` 以油箱百分比指定 FM1 单圈消耗，用于实时策略。初始进站规划仍读取车辆配置。`--seconds` 限制程序运行时间，不能据此认定比赛结束。
 - **主动停止**　在另一终端将 `$run` 指向实际运行目录，执行 `Set-Content -LiteralPath (Join-Path $run 'stoprun') -Value 'stop' -Encoding ascii`。主循环读取后退出并尝试暂停。站内服务期间要等控制返回主循环。等待进程退出，再用第二节检查 `paused=True`。不要反复发送 Options。
 
+- **计时赛制冲线**　WTC 700 自动圈数模式在第 5 圈及以后，若倒计时持续归零至少 2 秒、终点前仍有近期归零读数、车辆已到 13,300 米以后，且 UDP 圈号递增一圈，则记录 `RACE_FINISH` 并释放驾驶接口，跳过暂停和后续切换视角。单独归零仍要跑完当前圈。名次和最终成绩以游戏结算页为准。
+
 ## 4. 掉位与进站
 
 `async_runner.py` 的 `RankGuard` 只使用新画面。稳定 0.45 秒建立或更新最佳名次，连续掉位 1 秒触发 `OVERTAKEN_STOP`。有效读数中断超过 0.4 秒会重置确认计时。
