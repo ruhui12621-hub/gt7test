@@ -323,6 +323,13 @@ class TrafficMPC:
                 inst_a = (v_obs_now - self._obs_v_ms) / max(dt, 0.04)
                 self._obs_a_ms2 = float(np.clip(0.75 * self._obs_a_ms2 + 0.25 * inst_a, -11.5, 3.0))
                 self._obs_v_ms = 0.65 * self._obs_v_ms + 0.35 * v_obs_now
+            # At low speed the ego car's own braking was interpreted as
+            # ongoing deceleration of a rival already pulling away. Drop
+            # that prediction only on a widening gap outside contact range.
+            if (v_kph < 65 and 1.6 <= obs_ds < 6 and dw_est < -25
+                    and self.prev_w is not None and car.width < self.prev_w):
+                self._obs_a_ms2 = max(0.0, self._obs_a_ms2)
+                self._obs_v_ms = max(v_ego_ms, self._obs_v_ms)
             self._last_obs_state = {
                 "active": True,
                 "ds": obs_ds,
@@ -349,7 +356,9 @@ class TrafficMPC:
             }
 
         on_straight = (v_kph >= 185.0) and (abs(kappa_cur) < 0.0018)
-        high_speed = v_kph >= 255.0
+        # At 245-255 km/h a short slipstream behind two staggered
+        # cars left <3 m for the second pass. Commit to a clear lane early.
+        high_speed = v_kph >= 255.0 or (on_straight and v_kph >= 245 and wetness < .18)
         min_w = 48 if high_speed else 75
         gas_cap = 255
         brake_min = 0
@@ -472,7 +481,7 @@ class TrafficMPC:
                         brk_w = 155 if high_speed else 205
                         lift_w = 115 if high_speed else 155
                         # A blocked lane need not mean a shrinking gap on exit.
-                        if v_kph < 100 and self.dw_dt < -25 and 155 <= car.width < 235:
+                        if v_kph < 100 and self.dw_dt < -25 and 155 <= car.width < 245:
                             gas_cap = 175 if car.width < 200 else 110
                         elif car.width >= brk_w and abs(car.x) < 110 and (v_kph >= 85.0 or self.dw_dt > 15.0 or car.width >= 245):
                             gas_cap = 0

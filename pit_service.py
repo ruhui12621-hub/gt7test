@@ -47,7 +47,12 @@ def im_selected(im):
     if np.median(gray[488:516, 420:540]) > 150:
         return False
     tiles = [np.median(gray[395:461, x-43:x+43]) for x in (280, 380, 480, 580, 680)]
-    return tiles[3] > 155 and max(tiles[:3] + tiles[4:]) < 130
+    # Some HUD themes leave the selected card dark and highlight
+    # only the cursor. Accept a bright triangular pointer on the IM
+    # card ONLY when the unselected lower pill has gone dark.
+    pointer = gray[435:465, 570:604]
+    cursor_on_im = np.count_nonzero(pointer > 216) > 78
+    return (tiles[3] > 155 or cursor_on_im) and max(tiles[:3] + tiles[4:]) < 130
 
 
 def verify_tire_change(before, after):
@@ -141,13 +146,17 @@ def execute_pit_stop(
                 break
             time.sleep(0.15)
 
+        if not modal_seen:
+            print("PIT_MODAL_TIMEOUT", flush=True)
+            return {"rolling_exit": False, "change_tires": False}
         # 2. Explicitly select new tires (move UP off 'Don't Change' onto the enabled IM slot)
         if modal_seen:
             print("PIT_MODAL_SEEN", flush=True)
             if change_tires:
                 time.sleep(0.75)
                 for attempt in range(3):
-                    menu.press("up")
+                    if menu.press("up") != "OK":
+                        continue
                     time.sleep(0.45)
                     for _ in range(max(0, int(tire_right_taps) - 1)):
                         menu.press("right")
@@ -163,7 +172,9 @@ def execute_pit_stop(
                 else:
                     print("PIT_TIRE_SELECTION_UNVERIFIED", flush=True)
                     return {"rolling_exit": False, "change_tires": False}
-            menu.press("cross")
+            if menu.press("cross") != "OK":
+                print("PIT_TIRE_INPUT_FAILED", flush=True)
+                return {"rolling_exit": False, "change_tires": False}
             print("PIT_TIRE_REQUESTED" if change_tires else "PIT_TIRE_SKIPPED", flush=True)
             time.sleep(1.0)
 

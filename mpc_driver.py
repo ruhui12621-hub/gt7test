@@ -67,13 +67,20 @@ class MPCTrackDriver(UDPTrackDriver):
             # but retain the real braking point for the tightening right.
             for center, radius, taper, width in (
                 (423, 65, 24, 23), (1110, 190, 36, 21),
-                (6060, 95, 24, 15), (11420, 47, 20, 21),
+                (6060, 95, 24, 15), (7671, 22, 10, 11), (11420, 47, 20, 21),
                 (12115, 140, 33, 23), (13407, 34, 14, 27)
             ):
                 blend = np.clip((radius - np.abs(s - center)) / taper, 0, 1)
                 kernel = np.ones(width) / width
                 for values in (x, z, kappa):
                     values += blend * (np.convolve(values, kernel, "same") - values)
+            # R34 cuts the inside grass at the Esses even with <1 m
+            # reference error. Shift away from the left kerb gradually.
+            offset = 1.35 * np.exp(-.5 * ((s - 1393) / 28) ** 2)
+            tx, tz = np.gradient(x), np.gradient(z)
+            x -= tz * offset
+            z += tx * offset
+            kappa += np.gradient(np.gradient(offset))
         return cls(s, x, z, kappa, mu_map=mu_map, y=y, slope=slope, **kwargs)
 
     def _accel_max_at(self, v_kph):
@@ -277,6 +284,8 @@ class MPCTrackDriver(UDPTrackDriver):
 
         # Check if ego can physically clear rival laterally before longitudinal contact
         lat_rate = 1.5 if in_heavy_brake else (3.2 if k_max < 0.0022 else 2.0)
+        if not in_heavy_brake and k_max < .0018 and v0 > 64 and chosen_side and ds0 < 18:
+            lat_rate = 4.2
         lat_needed = max(0.0, abs(y_pass_tgt - y_car_rel)) if chosen_side != 0 else 9.9
         v_closing = max(0.0, v0 - v_obs0)
 
@@ -373,6 +382,12 @@ class MPCTrackDriver(UDPTrackDriver):
                     and mu >= .93 and tire_wear < .55 and abs(yaw_rate) < .70
                     and max(abs(front_slip), abs(rear_slip)) < .15):
                 grip = max(grip, .92)
+            # Ford left-right has the same lag on the direction change.
+            # Limit to the dry, settled exit before the second island.
+            if (self.idx is not None and 13192 <= self.s[self.idx] <= 13234
+                    and mu >= .93 and tire_wear < .55 and abs(yaw_rate) < .55
+                    and max(abs(front_slip), abs(rear_slip)) < .09):
+                grip = max(grip, .91)
             self.set_mu(float(mu) * wear_factor * grip)
         # After an automatic return from gravel the car is teleported,
         # often with full lock still stored from the recovery manoeuvre.
@@ -580,6 +595,13 @@ class MPCTrackDriver(UDPTrackDriver):
                 if (11415 <= self.s[i0] < 11485 and 1.8 <= dist_err < 4.5
                         and self.mu >= .70 and abs(yaw_rate) < .8 and v_kph < 110):
                     trim = max(trim, v_tgt_kph * .90)
+                if (12065 <= self.s[i0] <= 12190 and 1.8 <= dist_err < 4.7
+                        and self.mu >= .70 and abs(yaw_rate) < .65 and v_kph < 115
+                        and max(abs(front_slip), abs(rear_slip)) < .13):
+                    trim = max(trim, min(105, v_tgt_kph * .86))
+                if (1340 <= self.s[i0] <= 1395 and dist_err < 1.4 and self.mu >= .82
+                        and abs(yaw_rate) < .65 and abs(front_slip) < .14):
+                    trim = max(trim, min(74, v_tgt_kph * .96))
                 if (990 < self.s[i0] < 1240 and self.mu >= .86 and dist_err < 1.5
                         and abs(yaw_rate) < .55 and abs(front_slip) < .12):
                     trim = max(trim, min(130, v_tgt_kph * .88))

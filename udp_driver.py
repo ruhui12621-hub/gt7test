@@ -151,14 +151,20 @@ class UDPTrackDriver:
             for start, apex, speed in (
                 (245, 425, 213), (400, 528, 156), (510, 766, 84), (865, 1028, 156), (1000, 1148, 136), (1190, 1362, 86),
                 (1580, 1814, 108), (3500, 3965, 86),
-                (5500, 5940, 92), (7100, 7545, 152), (7460, 7640, 78),
-                (9100, 9575, 97),
+                (5500, 5940, 92),
+                # Avoid a full-throttle burst between chicane apexes
+                # followed by full braking on the kerb alongside traffic.
+                (5950, 5993, 87), (7100, 7545, 152), (7460, 7640, 78),
+                (9100, 9575, 97), (9790, 10059, 78),
+                # Porsche right: finish most braking before steering lock.
+                # Simultaneous full brake and lock caused a snap onto grass.
+                (11910, 12022, 129), (12022, 12049, 123),
             ):
                 zone = (self.s >= start) & (self.s <= apex)
                 distance = apex - self.s[zone]
                 # Measured deceleration above 240 km/h exceeds 14 m/s².
                 # Keep the conservative last 140 m for turn-in.
-                extra = np.maximum(0, distance - 140) if self.mu >= .94 and apex in (3965, 9575) else 0
+                extra = np.maximum(0, distance - 140) if self.mu >= .94 and apex == 3965 else 0
                 limit = 3.6 * np.sqrt((speed / 3.6)**2 + 2 * decel * distance + 2 * extra)
                 self.v_opt[zone] = np.minimum(self.v_opt[zone], limit)
 

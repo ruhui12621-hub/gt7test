@@ -38,12 +38,31 @@ class TestPitService(unittest.TestCase):
         self.assertFalse(verify_tire_change(worn, []))
         self.assertTrue(verify_tire_change(worn, [[0, 0, 0, 0]] * 3))
 
+    def test_dont_change_never_receives_cross(self):
+        import sys
+        import async_runner
+        import numpy as np
+        from unittest.mock import Mock, patch, call
+        from pit_service import execute_pit_stop
+        menu, tel = Mock(), Mock()
+        menu.press.return_value = "OK"
+        tel.wait_fresh.return_value = (None, False)
+        im = np.zeros((540, 960, 3), dtype=np.uint8)
+        im[485:522, 410:550] = 220
+        with patch.dict(sys.modules, {"menu": menu, "video": Mock()}), \
+             patch("async_runner.capture_obs_frame", return_value=(1, im)), \
+             patch("pit_service.time.sleep"):
+            result = execute_pit_stop("mock", 4, telemetry=tel, unpause_first=False)
+        self.assertFalse(result["rolling_exit"])
+        self.assertEqual(menu.press.call_args_list, [call("up")] * 3)
+
     def test_rolling_exit_keeps_driver_session(self):
         from unittest.mock import Mock, patch, call
         import sys
         import async_runner  # Load torch outside the temporary module registry.
         from pit_service import execute_pit_stop
         tel, menu = Mock(), Mock()
+        menu.press.return_value = "OK"
         entry = dict(fuel_pct=8, speed_kph=70, on_track=True)
         packets = [entry, entry, dict(entry, speed_kph=0, fuel_pct=94),
                    dict(entry, speed_kph=55, fuel_pct=100)]
