@@ -364,7 +364,14 @@ class MPCTrackDriver(UDPTrackDriver):
             ratio = abs(yaw_rate) / max(expected_yaw, 1e-3)
             # Understeer (ratio < 0.72) or oversteer (ratio > 1.35) lowers online grip_hat smoothly
             if ratio < 0.72 or ratio > 1.35:
-                self._grip_hat = max(0.76, self._grip_hat - 0.008)
+                # In the second straight's passing lane a rapid steering
+                # reversal precedes the yaw response by several frames.
+                # Slow only this estimator, retaining wet and wear derates.
+                changing_lane = (self.idx is not None and 5480 <= self.s[self.idx] <= 5770
+                                 and v_kph > 215 and mu is not None and mu >= .90
+                                 and abs(yaw_rate) < .27
+                                 and max(abs(front_slip), abs(rear_slip)) < .055)
+                self._grip_hat = max(0.76, self._grip_hat - (.003 if changing_lane else .008))
             else:
                 self._grip_hat = min(1.0, self._grip_hat + 0.003)
         else:

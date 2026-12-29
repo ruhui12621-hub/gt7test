@@ -1,45 +1,102 @@
-# 勒芒 WTC 700 实车交接 · 2026-12-28
+# 勒芒 WTC 700 程序交接
 
-**当前规则**　进站圈 12,500 米起，站内及出站后 30 秒内被超直接继续，不报告、不暂停。随后按当前名次重新监控。已因进出站掉位而暂停时，确认“继续”选中后加 `--pit-exit-grace` 续跑。普通掉位仍暂停复盘。
+适用于 Windows、GT7 勒芒 30 分钟、R34（`car_id=210`）和 IM 轮胎。下列命令在仓库根目录用 PowerShell 执行。工程约束见 [AGENTS.md](AGENTS.md)。
 
-以下为历史交接，原场已续跑。不要为了检查状态启动 `async_runner.py`，它会自动发送确认键。
+**只检查程序时，执行前两节即可。** `async_runner.py` 在视频就绪、控制器返回 `READY` 后会发送确认键。它不会检查菜单当前高亮的选项。启动前必须核对游戏状态。
 
-## 历史暂停点
+## 1. 安装与离线验证
 
-- R34（car_id 210），IM，勒芒 30 分钟，第 1 圈，尚未进站。最后一次只读 UDP 复核为 `paused=True`、`on_track=True`、11,457 米、68.96 km/h、剩油 71.34%。
-- 最后录像显示 P6，倒计时约 26:20。刚刚从 P5 掉至 P6，日志为 `OVERTAKEN_STOP P5->P6 t=43.81s s=11457.0m v=69.0kph`，随后 `Pause request OK`。控制进程已退出。
-- 上次在印第安纳波利斯撞墙后已修复并重开。**本场**从 `restart1` 开始，之后按顺序续跑 `stint2`、`stint3`、`stint4`、`stint5`。旧场的 `race1` 至 `race3` 仅作对照。
-
-## 优先处理
-
-1. 先复盘保时捷弯入口。看 `stint5/udp_60hz.csv` 中 38.8–43.8 秒和 `v_0038.jpg` 至 `v_0044.jpg`。白红赛车从右侧通过。11,344 米速度 176 km/h，11,413 米降至 104，11,450 米仅 75，偏线 4.22 米。前段持续重刹、轮胎滑移，后段出现近车制动。需要分开检查制动起点、在线抓地力修正和侧车检测。尚未确认根因或修复，不能直接把该段当作干净圈训练。
-2. 核对计时。最后一段 CSV 的 `remaining_s` 停在 1620，录像 `v_0043.jpg` 显示 26'20。检查 `mfd_nav.read_remaining_time_s` 及 `_VisionProcessor` 的时钟过滤和超时恢复。进站前复核圈数、实际油耗和燃油图，重启控制程序不会继承全部策略状态。
-3. 修复、验证后再续跑。普通被超车时暂停，检查前 5 秒遥测和录像，优化后续跑。撞墙、严重冲出赛道等重大失误在修复后**重开比赛**。不要对普通掉位自动重试。第 3 圈计划进站，依据实况决定，按 AGENTS.md 在行驶中或下次常规暂停时复核。
-
-## 本机证据和验证
-
-仓库外的本地目录为 `%USERPROFILE%\Documents\Codex\2026-12-28\https-github-com-ruhui12621-hub-gt7test\work`。仓库位于其 `repo` 子目录。各段日志在同级的 `<段名>.log`，原始 CSV 和录像帧在 `<段名>\` 中，未上传。每次恢复从零计时。视觉进程在恢复前已启动，帧号不等同于秒数。按文件写入时间相对 CSV 创建时间对齐。短段需指定 `--lap 1`，分段报告可能漏掉未跑满的最后一公里。
-
-在上述本机仓库目录，先按 README 设置 PYTHONPATH。以下命令不会发出游戏按键。
+推荐使用 Python 3.12。`requirements.txt` 包含 NumPy、OpenCV 和 PyTorch。CPU 版 PyTorch 即可。实机所需的 `menu` 和 `video` 接口由外部程序提供。
 
 ```powershell
+python -m pip install -r requirements.txt
 python -m unittest discover -s . -p "test_*.py" -q
+if ($LASTEXITCODE) { throw "Unit tests failed" }
 python verify_lemans.py
-python spot_check.py ..\stint5 --lap 1 --top 1
-python ..\check.py
+if ($LASTEXITCODE) { throw "Lap verification failed" }
 ```
 
-本次 116 项测试全部通过，R34 IM 离线模拟 262.65 秒，完成整圈，出界步数 0。实车未验证完整雨战、进站和完赛。桌面操作遵循用户的 Skydive 限制。确认控制器、采集卡、UDP 和实际暂停菜单的“继续”选中状态后，只有用户要求继续且已完成复盘验证时才执行下列命令。目录名须使用新名称。
+每次启动实机或提交前都要通过这两项验证。`verify_lemans.py` 使用 `track_udp_r34_ilc.npz` 和 `profiles/car_210_r34.json`，要求完成整圈且 `off_track_steps=0`。离线模拟不覆盖真实菜单、雨战、交通或进站后的换胎效果。
+
+## 2. 实机连接与只读检查
+
+安装 [ChiakiForge](https://github.com/ruhui12621-hub/ChiakiForge) 与配套的 [控制器接口](https://github.com/ruhui12621-hub/chiaki-ng-controller)，连接 PS5 和 OBS 采集源。把以下三个示例值换成本机实际配置。两个路径分别指向能导入 `menu` 和 `video` 的目录。遥测使用 UDP 33739/33740。先确认没有其他驾驶进程占用接口。
 
 ```powershell
-python -u async_runner.py ..\stint6 --track-map track_udp_r34_ilc.npz --profile profiles/car_210_r34.json --seconds 2300 --tire IM --auto-mu --auto-strategy --total-laps 0 --stop-on-overtaken
+$env:CHIAKI_API = 'D:\ChiakiForge\api'
+$env:OBS_API = 'D:\OBS\lib'
+$env:PS5_IP = '192.0.2.10'
+$env:PYTHONPATH = "$env:CHIAKI_API;$env:OBS_API;."
+python -c "import menu,video; print(menu.call('status')); print(video.capture()[0])"
+@'
+import os
+from gt7_telemetry import GT7Telemetry
+tel = GT7Telemetry(os.environ["PS5_IP"], timeout=0.5)
+try:
+    for _ in range(6):
+        pkt = tel.poll()
+        if pkt is not None:
+            print({k: pkt[k] for k in ("car_id", "on_track", "paused", "lap", "fuel_pct")})
+            break
+    else:
+        raise SystemExit("NO_PACKET")
+finally:
+    tel.close()
+'@ | python -
 ```
 
-此命令用于中途续跑。只有重试回到 P20、满油、30:00 的滚动发车点时，才加 `--rolling-start`。检查状态时不要重复按 Options，以免误恢复。
+这些命令不发送游戏按键。核对 `READY`、16∶9 画面和新鲜遥测。采集帧超过 400 毫秒会被拒绝，视觉模块统一处理为 960×540。检查画面时确认是车头视角，名次、倒计时、四轮胎条和燃油图可读。`NO_PACKET`、`BUSY`、菜单不明或视频停滞时先排查连接。
 
-## 已改动及验证范围
+## 3. 启动、续跑和停止
 
-- 名次只用更新的画面确认，稳定 0.45 秒建立基准，连续掉位 1 秒触发暂停。超过 0.4 秒的读数中断会重置确认计时。修正单个 8 被识别为 3 的问题，旧场录像回放确认为 P9 → P8 → P9。
-- 增加名次、倒计时、视觉帧、交通与燃油图等 CSV 字段。恢复前先等待视觉进程。赛道中段持续大幅偏线会触发 `OFF_TRACK_STOP`，仍需复核录像。偏线超过 5 米时限制油门。
-- 调整第二减速弯和印第安纳波利斯制动目标，改进慢弯跟车、车距拉开时的制动释放和穆桑弯纠偏。旧场在 9,671 米处偏线 11.91 米并撞护栏。本场 `stint5` 通过 9,680 米处偏线约 0.49 米。这只是一次实车对照。第二减速弯和穆桑弯的最后调整仍待下一圈验证。
-- 赛道文件和 R34 车辆配置未改动。后续若需复现实车状态，不要混用其他日期的旧工作副本。
+确认游戏已暂停且选中了正确的继续选项。每次启动都创建新目录，避免覆盖旧 CSV。以下示例仅用于滚动发车，假设当前燃油图是 FM1。
+
+```powershell
+$run = Join-Path '..' ('wtc700_' + (Get-Date -Format 'yyyyMMdd_HHmmss'))
+$common = @('--telemetry', $env:PS5_IP, '--track-map', 'track_udp_r34_ilc.npz',
+            '--profile', 'profiles/car_210_r34.json', '--seconds', '2300',
+            '--tire', 'IM', '--auto-mu', '--auto-strategy', '--total-laps', '0',
+            '--stop-on-overtaken')
+python -u async_runner.py $run @common --initial-fm 1 --rolling-start 2>&1 | Tee-Object "$run.log"
+```
+
+- **普通续跑**　重新生成 `$run`，复用 `$common`，去掉 `--rolling-start`。`--initial-fm` 必须与实际燃油图一致，取值 1 至 6。重启会重置名次基准、磨损滤波、油耗估计和已进站标记。
+- **进站相关误停**　确认是进出站掉位导致的旧暂停，核对“继续”后直接续跑，附加 `--pit-exit-grace`。普通掉位不可加此参数。
+- **圈数和油量**　`--total-laps 0` 先按 7 圈规划，再依据倒计时调整。正整数固定规划圈数。`--fuel-per-lap` 以油箱百分比指定 FM1 单圈消耗，用于实时策略。初始进站规划仍读取车辆配置。`--seconds` 限制程序运行时间，不能据此认定比赛结束。
+- **主动停止**　在另一终端将 `$run` 指向实际运行目录，执行 `Set-Content -LiteralPath (Join-Path $run 'stoprun') -Value 'stop' -Encoding ascii`。主循环读取后退出并尝试暂停。站内服务期间要等控制返回主循环。等待进程退出，再用第二节检查 `paused=True`。不要反复发送 Options。
+
+## 4. 掉位与进站
+
+`async_runner.py` 的 `RankGuard` 只使用新画面。稳定 0.45 秒建立或更新最佳名次，连续掉位 1 秒触发 `OVERTAKEN_STOP`。有效读数中断超过 0.4 秒会重置确认计时。
+
+**仅在进站策略已启用的进站圈，从 12,500 米起，经站内服务到出站后 30 秒，掉位直接继续，不报告、不暂停。** 随后重新建立名次基准，不补报静默期事件。此规则只针对掉位。选胎失败、车辆失控和采集故障仍要处理。
+
+`strategy_model.py` 规划停站，`pit_control.py` 和 `pit_waypoints.npy` 引导入站，`pit_service.py` 接手按键。第 2 圈起，前胎磨损达到 75% 且连续 5 次检查成立时可触发额外进站。检查间隔约 4 秒。末圈或已确认剩余不足 180 秒时，取消尚未驶入维修通道的自动进站。
+
+| 日志 | 含义与处理 |
+| --- | --- |
+| `PIT_MODAL_SEEN` | 已看到选胎界面。等待菜单稳定，按上，连续两帧确认 IM 选中且“不更换”未高亮。 |
+| `PIT_TIRE_SELECTION_UNVERIFIED` / `PIT_TIRE_INPUT_FAILED` | 三次选择仍无法核实，或确认按键失败。检查 `pit_modal_before.jpg` 和 `pit_selection_*.jpg`，禁止盲按确认。 |
+| `PIT_TIRE_REQUESTED` / `PIT_PLAN` | 仅代表已请求换胎、已计算加油目标。用 UDP 的 `fuel_pct` 单独核实实际油量。 |
+| `PIT_EXIT_ROLLING` | 恢复驾驶控制并启动掉位静默期。换胎复核由后台任务执行。 |
+| `PIT_TIRE_CONFIRMED` | 入站前后各有至少三帧有效胎条。出站连续三帧四轮磨损都不超过 15%，最严重磨损相对入站前下降至少 15 个百分点。 |
+| `PIT_TIRE_UNVERIFIED` 或缺失确认日志 | 尚无充分证据。检查原始画面和四轮读数，不能把加满油、HUD 消失、滤波归零或按键回执当作换胎成功。 |
+| `PIT_MODAL_TIMEOUT` / `PIT_SERVICE_TIMEOUT` | 进站流程未能正常交还控制。核对实际菜单、控制器和 UDP 暂停标志后再处理。 |
+
+选胎识别针对 IM 菜单布局。更换轮胎种类、视角或 HUD 布局后，先用保存的画面验证识别。胎条从上往下变红。`mfd_nav.detect_tire_wear` 返回左前、右前、左后、右后四轮读数。**新版选胎与出站复核已有自动化测试，完整实机换胎流程仍待验证。**
+
+## 5. 复盘与维护
+
+```powershell
+python spot_check.py $run --top 1
+```
+
+短段可追加 `--lap` 和具体圈号。每圈或每段对照 `udp_60hz.csv` 与 `v_*.jpg`，检查最慢的一公里及前后各 2 秒。普通掉位另看事件前 5 秒，必要时跨段追溯。视觉进程先于驾驶启动，帧序号与 CSV 秒数可能有偏差，可用文件写入时间和画面倒计时校准。短段未生成完整分段报告时直接检查原始数据。
+
+| 现象 | 优先检查 |
+| --- | --- |
+| 误读名次、计时或磨损 | `mfd_nav.py`、`camera_view.py`、`async_runner.py`。比对 `frame`、`rank`、`remaining_s`、`bumper` 和原始画面。 |
+| 变线后减速或跟车急刹 | `traffic_model.py`、`mpc_driver.py`。检查 `obs_ds`、`obs_dy`、`mu_eff`、`brake_min` 和前后轮滑移。第二段直道 5,480–5,770 米仅在高速、低滑移和较高抓地力下放慢抓地力估计下降速度。 |
+| `OFF_TRACK_STOP`、转向摆动或冲出赛道 | `udp_driver.py`、`mpc_driver.py`、`udp_track.py`。对照 `lat_err`、`steer`、`yaw_rate`、`v_target` 与路肩画面。 |
+
+普通掉位先复盘、优化、通过验证后续跑。严重撞车或大幅冲出赛道按 [AGENTS.md](AGENTS.md) 处理。`--auto-ilc-loop` 只用于无车计时赛，启用后会关闭自动比赛策略并可能更新赛道文件。原始遥测、采集帧和运行日志保留在仓库外。

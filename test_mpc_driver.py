@@ -29,6 +29,22 @@ class TestMPCDriver(unittest.TestCase):
         ms_per_step = (time.perf_counter() - t0) * 1000.0 / 200.0
         self.assertLess(ms_per_step, 2.0)
 
+    def test_second_straight_grip_filter_is_local_and_slip_limited(self):
+        s = np.arange(5200, 6000, dtype=float)
+        zeros = np.zeros_like(s)
+        for pos, mu, slip, expected in (
+            (5600, .92, .01, .997),
+            (5400, .92, .01, .992),
+            (5600, .84, .01, .992),
+            (5600, .92, .09, .992),
+        ):
+            with self.subTest(pos=pos, mu=mu, slip=slip):
+                drv = MPCTrackDriver(s, zeros, s, zeros, v_top_kph=318, mu=mu)
+                drv.idx = pos - 5200
+                drv._prev_delta = .04
+                drv.step(0, pos, 0, 75, 270, mu=mu, yaw_rate=.12, front_slip=slip)
+                self.assertAlmostEqual(drv._grip_hat, expected)
+
     def test_offline_lemans_simulation_r34(self):
         repo = Path(__file__).resolve().parent
         tmap = repo / "track_udp_r34_ilc.npz"

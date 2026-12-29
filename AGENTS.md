@@ -2,7 +2,7 @@
 
 Any AI agent opening this repository MUST follow these workflow, verification, and post-lap spot-check rules before modifying code or running PS5 sessions.
 
-Read [HANDOFF.md](HANDOFF.md) first for the paused WTC 700 session and outstanding checks. Never resume a handed-off session just to inspect it.
+Read [HANDOFF.md](HANDOFF.md) first for program setup, verification, pit handling and diagnostics. Never start the runner just to inspect game state.
 
 ## 0. Companion Repositories (Input & Capture Stack)
 When investigating controller latency, Named Pipe `menu.Driver()` IPC, OBS frame capture, or Chiaki UDP feedback transmission, refer directly to these upstream source repositories (no need to ask the user for locations):
@@ -15,17 +15,17 @@ When investigating controller latency, Named Pipe `menu.Driver()` IPC, OBS frame
 - If a previous runner already paused for a pit-related loss, verify the pause menu and resume directly with `--pit-exit-grace`. Do not retry or wait for a review. Keep ordinary overtaken and incident checks elsewhere, including earlier on the pit lap.
 - Audit the lap and service from recorded data while driving or at the next ordinary stop. Keep the verification gate before every run and sync. No mandatory pit-exit pause.
 
-### 换胎失败教训（2026-12-28 勒芒 WTC 700）
-- 第 3 圈进站，光标尚未落稳就按了上，确认时仍在“不更换”。只完成了加油。旧版日志把确认键发出误记为换胎成功。进出站四轮读数均约 78%、67%、67%、56%，第 6 圈三条胎已全红。
+### 勒芒 WTC 700 换胎失败防护
+- 选胎菜单尚未稳定时，上方向键可能被忽略，确认键会选中“不更换”，导致只加油。旧版曾把按键回执误记为换胎成功。
 - 永远先核对实际高亮轮胎，排除“不更换”，再确认。重试仍无法核实就记录失败，不能盲按。进站掉位静默规则不能掩盖选胎失败或车辆故障。
 - 960×540 车头视角的胎条从上向下变红，前轮 y=480..497，后轮 y=507..524。出站需用连续有效画面复核四轮白条恢复、磨损较进站前下降。不得把 HUD 消失、平滑数值重置、按键回执、加满油或切换到加油界面当成已换胎。
 - 保留入站、选胎、出站证据在本地。向用户分别说明换胎与加油结果。未核实须明确标记，不得报告成功。
 
 ## 2. Mandatory Post-Lap Timeout Audit & Visual Spot-Check Mechanism
 Never optimize purely from aggregate lap times or CSV averages. After every completed stint or lap:
-1. **Run `spot_check.py`** on the session directory:
+1. **Run `spot_check.py`** on the session directory (set `$run` as in HANDOFF.md).
    ```powershell
-   python spot_check.py <session_dir> --top 1
+   python spot_check.py $run --top 1
    ```
 2. **Find the most suspicious overrun 1 km segment** (`diff_s` vs offline digital-twin reference timetable).
 3. **Inspect BOTH synchronized 60 Hz telemetry AND 1 Hz recorded video frames (`v_XXXX.jpg`)** covering `[t_start - 2s, t_end + 2s]`:
@@ -46,7 +46,7 @@ Never optimize purely from aggregate lap times or CSV averages. After every comp
 6. **Unattended Time-Trial Auto-ILC (`--auto-ilc-loop`)**:
    - To tune `mu_map` and auto-learn 3D track elevation/slope `y(s), slope(s)` with zero human intervention, enter GT7 Time Trial (empty track) and run:
      ```powershell
-     python async_runner.py <session_dir> --track-map track_udp_r34_ilc.npz --profile profiles/car_210_r34.json --auto-ilc-loop --max-ilc-laps 10 --seconds 3600
+     python async_runner.py ..\run_tt_auto_ilc --telemetry $env:PS5_IP --track-map track_udp_r34_ilc.npz --profile profiles/car_210_r34.json --auto-ilc-loop --max-ilc-laps 10 --seconds 3600
      ```
    - At every lap crossing, the runner runs 4-signal ILC (`lat_err`, `abs_steer`, `front_slip`, `rear_slip`), learns 3D `y(s)` / `slope(s)` from UDP, hot-reloads `udp_drv.update_mu_map()` in `< 2 ms`, and atomically persists the upgraded `.npz` until convergence.
 
@@ -67,15 +67,15 @@ Never optimize purely from aggregate lap times or CSV averages. After every comp
   - Never trigger `AUTO_STRATEGY_EMERGENCY_PIT` on the final lap (`cur_lap >= eff_total_laps`). Only fill full tank (`max(4, laps_left)`) on mid-race pits (`<= L3`).
 
 ## 4. Verification Gate Before Every PS5 Run & Commit
-1. Run full unit test suite (must be 100% pass, currently **116/116**):
+1. Run full unit test suite (all tests must pass):
    ```powershell
-   $env:PYTHONPATH = 'C:\Users\admin\Desktop\新建文件夹\ChiakiForge-Windows-x64\ChiakiForge;C:\Users\admin\Documents\Codex\2026-12-20\obs-2\work\lib;.'
+   $env:PYTHONPATH = "$env:CHIAKI_API;$env:OBS_API;."  # See HANDOFF.md
    python -m unittest discover -s . -p "test_*.py" -q
    python verify_lemans.py
    ```
 2. Verify offline digital-twin simulation (`offline_sim.py` with `MPCTrackDriver` + `profiles/car_210_r34.json` + `track_udp_r34_ilc.npz`) completes with **`off_track_steps == 0`**.
 
-## 5. Current Handoff State (Latest Verified Baseline)
+## 5. Architecture and historical benchmarks
 - **Control & Perception Stack**:
   - **Event-driven 60 Hz loop** (`gt7_telemetry.py` `wait_fresh()` + `_AsyncDriverSender` non-blocking IPC): achieved **`59.7 Hz`** (`dt_med = 16.0 ms`) live on PS5.
   - **GIL-free isolated-process vision** (`ProcessVisionWorker` via Windows `spawn` + shared memory, `ABOVE_NORMAL` control / `BELOW_NORMAL` vision priority).
